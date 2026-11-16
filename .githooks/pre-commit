@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Refuses a commit that contains something shaped like a secret.
+# Secrets belong in .env, which git ignores.
+#
+# Enable with:  git config core.hooksPath .githooks
+# Bypass with:  git commit --no-verify
+
+set -euo pipefail
+
+# Only inspect what is actually staged, and skip deletions.
+mapfile -t staged < <(git diff --cached --name-only --diff-filter=ACM)
+[ ${#staged[@]} -eq 0 ] && exit 0
+
+status=0
+report() {
+    if [ $status -eq 0 ]; then
+        echo "=================================================================" >&2
+        echo " pre-commit: possible secret detected. Commit refused." >&2
+        echo "=================================================================" >&2
+    fi
+    echo " $1" >&2
+    status=1
+}
+
+for file in "${staged[@]}"; do
+    # .env.example is the template of empty keys; it is meant to be committed.
+    case "$file" in
+        .env.example|.githooks/pre-commit) continue ;;
+    esac
+    # Skip binaries and anything already gone.
+    [ -f "$file" ] || continue
+    if ! grep -Iq . "$file" 2>/dev/null; then continue; fi
+
+    # A .env or a service-account key should never be staged at all.
+    case "$file" in
+        .env|*/.env|*service-account*.json|*credentials*.json)
+            report "$file: this file must not be committed (see .gitignore)"
+            continue
+            ;;
+    esac
+
+    # An assignment to a token/secret/key variable with a non-empty value.
+    if grep -nEi \
+        '(lasair[_-]?token|api[_-]?token|secret|password|passwd)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_\-]{12,}' \
+        "$file" >/dev/null 2>&1; then
+        report "$file: assignment to a token/secret-shaped name with a real-looking value"
+    fi
+
+    # A bare long hex string: the shape of most API tokens.
+    if grep -nE '\b[0-9a-fA-F]{32,}\b' "$file" >/dev/null 2>&1; then
+        report "$file: long hex string (>=32 chars) -- looks like a token"
+    fi
+
+    # PEM private keys, i.e. the guts of a GCP service-account JSON.
+    if grep -nE 'BEGIN [A-Z ]*PRIVATE KEY' "$file" >/dev/null 2>&1; then
+        report "$file: PEM private key block"
+    fi
+
+    # A service-account JSON, whatever it has been renamed to.
+    if grep -nE '"type"[[:space:]]*:[[:space:]]*"service_account"' "$file" >/dev/null 2>&1; then
+        report "$file: GCP service account JSON"
+    fi
+done
+
+if [ $status -ne 0 ]; then
+    echo >&2
+    echo " Secrets belong in .env (gitignored). See .env.example." >&2
+    echo " If this is a false positive: git commit --no-verify" >&2
+fi
+exit $status

@@ -1,0 +1,20 @@
+# lenssn: conda environment (Python 3.12).
+#
+#   conda env create -f environment.yml
+#   conda activate lsst_alerts_multi_brok_test
+#   pip install -e .
+#
+# Without conda:
+#   python3.12 -m venv .venv && source .venv/bin/activate
+#   pip install -r requirements.txt && pip install -e .
+
+name: lsst_alerts_multi_brok_test
+
+channels:
+  - conda-forge
+
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - -r requirements.txt

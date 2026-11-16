@@ -1,0 +1,34 @@
+# lenssn: requirements (Python 3.12). Same list as environment.yml.
+
+# Lasair
+lasair>=0.1.4
+confluent-kafka>=2.15.0
+
+# Fink (data-transfer client; the REST routes need nothing)
+fink-client>=12
+fastavro
+
+# Pitt-Google (BigQuery, Cloud Storage)
+pittgoogle-client>=0.3.23
+google-cloud-bigquery[bqstorage,pandas]>=3.42
+google-cloud-storage>=3.13
+db-dtypes>=1.7
+
+# astronomy / geometry
+astropy>=8.0
+hpgeom
+
+# tables and numerics
+pandas>=2.2
+pyarrow>=25.0
+duckdb>=1.5
+numpy>=2.0
+
+# general
+requests
+pydantic>=2
+pydantic-settings>=2
+python-dotenv
+PyYAML
+tqdm
+typer

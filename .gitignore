@@ -1,0 +1,32 @@
+# secrets
+.env
+.secrets/
+*.json.key
+*service-account*.json
+*credentials*.json
+*-key.json
+
+# pipeline outputs
+data/
+
+# environments and caches
+envs/
+.venv/
+.conda/
+.conda-pkgs/
+.cache/
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# tooling
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/

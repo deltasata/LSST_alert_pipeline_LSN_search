@@ -1,0 +1,112 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lenssn"
+version = "0.1.0"
+description = "Collects LSST DIAObjects relevant to a lensed-supernova search, and their alert data, from public alert brokers"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+
+# Keep in step with requirements.txt.
+dependencies = [
+  "lasair>=0.1.4",
+  "confluent-kafka>=2.15.0",
+  "fink-client>=12",
+  "fastavro",
+  "pittgoogle-client>=0.3.23",
+  "google-cloud-bigquery[bqstorage,pandas]>=3.42",
+  "google-cloud-storage>=3.13",
+  "db-dtypes>=1.7",
+  "astropy>=8.0",
+  "hpgeom",
+  "pandas>=2.2",
+  "pyarrow>=25.0",
+  "duckdb>=1.5",
+  "numpy>=2.0",
+  "requests",
+  "pydantic>=2",
+  "pydantic-settings>=2",
+  "python-dotenv",
+  "PyYAML",
+  "tqdm",
+  "typer",
+]
+
+[project.optional-dependencies]
+dev = ["ruff", "mypy", "pytest", "pytest-cov", "types-PyYAML"]
+
+[project.scripts]
+lenssn = "lenssn.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lenssn = ["py.typed"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = [
+  "envs",
+  ".conda-pkgs",
+  ".conda",
+  ".cache",
+  ".config",
+  ".local",
+  ".ipython",
+  ".jupyter",
+  "data",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
+ignore = [
+  # Astronomy variable names (ra, dec, mjd, glat) keep their usual spelling.
+  "N806",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "tests"]
+exclude = "^(envs|\\.conda-pkgs|\\.cache|\\.local|data)/"
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unreachable = true
+no_implicit_optional = true
+strict_equality = true
+
+# Third-party astronomy/broker packages that ship no type information.
+[[tool.mypy.overrides]]
+module = [
+  "lasair.*",
+  "pittgoogle.*",
+  "confluent_kafka.*",
+  "astropy.*",
+  "hpgeom.*",
+  "dustmaps.*",
+  "astroquery.*",
+  "astropy_healpix.*",
+  "duckdb.*",
+  "tqdm.*",
+  "pandas.*",
+  "matplotlib.*",
+  "google.cloud.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "network: test requires network access (deselect with '-m \"not network\"')",
+]

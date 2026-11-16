@@ -1,0 +1,317 @@
+# Settings of the archive pipeline (`lenssn ...`). Every tunable lives here.
+# Values marked "resolved by discovery" are written by `lenssn discover-schema`.
+
+paths:
+  # Relative to the repository root.
+  data_root: data
+  raw: data/raw
+  interim: data/interim
+  candidates: data/candidates
+  cutouts: data/cutouts
+  catalogs: data/catalogs
+  logs: data/logs
+  docs: docs
+
+# ---------------------------------------------------------------------
+# Part A: where Set A comes from.
+#   lasair_rest   query a time window; reaches any past night. Default.
+#   lasair_kafka  read a saved-filter stream (about 7 days retained).
+# ---------------------------------------------------------------------
+alerts:
+  source: lasair_rest # lasair_rest | lasair_kafka
+  fallback: [] # e.g. [lasair_kafka]
+
+# ---------------------------------------------------------------------
+# Broker access. `pool.provider` is used by the `search` and `pool-check`
+# commands only; Part B chooses its broker with `partb.backend` below.
+# ---------------------------------------------------------------------
+pool:
+  provider: fink # fink | pittgoogle
+  # Tried in order if the preferred one is unavailable; the switch is logged.
+  fallback: [pittgoogle]
+  # Skip providers that hold no real survey data.
+  require_real_data: true
+  fink:
+    base_url: https://api.lsst.fink-portal.org
+    timeout_s: 90.0
+    min_interval_s: 0.2 # pause between requests
+    # The cone route sends one request per Set A object. Fink asks that runs
+    # of about 10,000 requests stay rare; the route refuses a larger Set A.
+    # 0 disables the check.
+    max_requests_per_run: 10000
+    cone_retries: 3 # attempts per cone (Fink's HTTP 502s come in bursts)
+  # ALeRCE: open query service (TAP) and stamp service; no account.
+  alerce:
+    tap_url: https://tap.alerce.online/tap
+    api_url: https://api-lsst.alerce.online
+    timeout_s: 600
+    # ALeRCE answers HTTP 429 for about 5 minutes after too many requests
+    # from one address and states no number; this pace stays well below it.
+    min_interval_s: 0.5
+    rate_limit_pause_s: 120 # pause after an HTTP 429
+    rate_limit_waits: 4 # such pauses before giving up
+    retries: 3
+    retry_pause_s: 2
+    cones_per_query: 200 # position searches written into one query
+    # The search runs on ALeRCE's mean position, the cut on Rubin's object
+    # position; the two differ by up to about 1.2 arcsec.
+    position_buffer_arcsec: 2.0
+    upload_chunk_size: 20000 # objects per uploaded list
+    max_rows: 1000000 # ALeRCE's limit for one answer
+    window_chunk_days: 2.0
+  # Babamul: needs a token, BABAMUL_API_TOKEN in .env (free account at
+  # https://babamul.caltech.edu/profile; tokens expire).
+  babamul:
+    base_url: https://babamul.caltech.edu/api/babamul
+    timeout_s: 600
+    min_interval_s: 0.2 # pause between requests
+    retries: 3
+    retry_pause_s: 2
+    positions_per_request: 1000 # Babamul's maximum
+    stamps_per_request: 100 # Babamul's maximum
+    max_workers: 12 # stamp requests in flight at once
+    # Babamul's object position is that of the first alert, up to about
+    # 3 arcsec from Rubin's object position; searches are widened by this.
+    position_buffer_arcsec: 3.0
+    history_radius_arcsec: 5.0 # circle searched to collect an object's alerts
+
+# ---------------------------------------------------------------------
+# Pitt-Google: BigQuery
+# ---------------------------------------------------------------------
+bigquery:
+  # The public project holding the alert tables. Queries read from it and are
+  # billed to your own project (GCP_PROJECT_ID in .env).
+  source_project: pitt-alert-broker
+  dataset: lsst
+
+  # One table per alert-schema version; together they tile the time axis.
+  # Parts B and C read the list of tables at run time. The names below are
+  # resolved by discovery and used by the older commands only.
+  table: alerts_v11_1
+  table_fqn: pitt-alert-broker.lsst.alerts_v11_1
+  science_table_fqn: pitt-alert-broker.lsst.alerts_v11_1
+  location: us-central1
+
+  # The cost guard refuses any query that does not filter on this column.
+  partition_column: kafkaPublishTimestamp
+  clustering_columns: [healpix9, healpix19, healpix29]
+
+  # Download results through the Storage Read API when it is available.
+  use_storage_read_api: true
+
+  # BigQuery bills on bytes scanned, not bytes returned.
+  cost_guard:
+    # Per-query ceiling. Every query is estimated first; above this it is
+    # refused.
+    max_gb_scanned: 5.0
+    # Monthly ceiling across all queries.
+    monthly_budget_gb: 800.0
+    ledger_path: data/bq_usage.jsonl
+    # $ per TiB scanned; used for the ledger's cost column only.
+    usd_per_tib: 6.25
+
+# ---------------------------------------------------------------------
+# Lasair
+# ---------------------------------------------------------------------
+lasair:
+  # The LSST instance. (lasair-ztf.lsst.ac.uk serves ZTF.)
+  api_endpoint: https://api.lasair.lsst.ac.uk/api
+
+  kafka:
+    # The LSST stream. (kafka.lsst.ac.uk:9092 serves ZTF;
+    # `lenssn discover-topics` checks which survey a broker announces.)
+    broker: lasair-lsst-kafka.lsst.ac.uk:9092
+    # Topics are named lasair_<user id><filter name>, one per saved filter.
+    topic: null # set by hand from your saved filter
+    # The place in the stream is remembered under this name; changing it
+    # re-reads everything the broker still holds.
+    group_id: lenssn-sherlock-v1
+    retention_days: 7
+    poll_timeout_s: 10.0
+    # Alerts held in memory before a file is written; the place in the
+    # stream is committed only after that.
+    batch_size: 5000
+
+  # Limits of a standard token. 10,000 rows is a per-call limit; `offset`
+  # pages beyond it.
+  api_limits:
+    max_calls_per_hour: 100
+    max_rows_per_query: 10000
+    max_rows_per_call: 10000
+    # Calls one run may spend on paging.
+    notebook_call_hard_stop: 10
+
+census:
+  window_hours: 24.0
+  min_window_hours: 0.5
+  divergence_fraction: 0.40
+  trailing_nights: 7
+
+# ---------------------------------------------------------------------
+# Part A: the filter that defines Set A.
+# ---------------------------------------------------------------------
+sherlock_filter:
+  glat_abs_min: 5.0 # |Galactic latitude|, degrees
+  n_dia_sources_min: 2
+  # The window bounds the first detection: firstDiaSourceMjdTai > now - N.
+  first_detection_within_days: 100
+  require_tns_null: true
+  exclude_classifications: ["VS", "CV", "BS", "AGN", "VARIABLE"]
+  host_sep_arcsec_min: 0.5
+  host_sep_arcsec_max: 10.0
+  # Whose detection count the n_dia_sources_min cut uses.
+  #   lasair  Lasair's column, which is Rubin's own counter; it runs low for
+  #           objects seen in back-to-back visits.
+  #   alerce  same filter, but an object below the cut at Lasair is kept if
+  #           ALeRCE, which counts the alerts themselves, has enough.
+  detection_count_from: lasair
+  # Lasair calls the recount may use.
+  recount_call_limit: 60
+
+# ---------------------------------------------------------------------
+# Part B: the criteria.
+# ---------------------------------------------------------------------
+pair_search:
+  radius_arcsec: 10.0
+  radius_arcsec_min: 0.5 # excludes self-matches
+  time_gap_days_max: 100.0
+
+  # HEALPix order 9 (nside 512, about 6.9 arcmin pixels): an object's own
+  # pixel and its 8 neighbours contain every possible companion. Computed
+  # with hpgeom, as Pitt-Google's healpix columns are.
+  healpix_order: 9
+  healpix_nside: 512
+  healpix_nest: true
+
+# ---------------------------------------------------------------------
+# Part B: which route runs. All share the criteria (lenssn/associate.py)
+# and return the same columns.
+#   pittgoogle   one SQL query; metered, guarded by the cost guard
+#   alerce       position searches bundled into queries; free
+#   babamul      1,000 positions per request; free, needs a token
+#   fink         one cone search per Set A object; free; refuses a Set A
+#                larger than pool.fink.max_requests_per_run
+#   fink_xmatch  one Fink crossmatch job against an uploaded catalogue of
+#                Set A positions; the job is submitted by hand on a web form
+# ---------------------------------------------------------------------
+partb:
+  backend: pittgoogle # pittgoogle | alerce | babamul | fink | fink_xmatch
+  pittgoogle:
+    # How BigQuery is asked. The cost is about the same for all three, and so
+    # is the result; they differ in how much is returned.
+    #   pairs   both tests run in BigQuery; only the pairs are returned
+    #   cone    nearby detections are returned; the tests run here
+    #   pixels  every detection in Set A's sky pixels is returned
+    # All three read every alert table in one query: a query per table would
+    # lose pairs whose members are in different tables.
+    strategy: pairs # pairs | cone | pixels
+
+# ---------------------------------------------------------------------
+# Part B: how the association is carried out.
+#   object  Method 1: object positions within radius_arcsec.
+#   alert   Method 2: any pair of alerts within radius_arcsec.
+# Only associations to a Set A object are recorded.
+# ---------------------------------------------------------------------
+associate:
+  spatial_method: object # object (Method 1) | alert (Method 2)
+
+  # Method 2 over a cone service: the cone is centred on object positions
+  # while the test is on alert positions, so the search radius is
+  # radius_arcsec + this buffer (twice the largest offset of an alert from
+  # its object position).
+  alert_buffer_arcsec: 2.0
+
+  # Concurrent cone searches (Fink route).
+  max_workers: 8
+
+  # Objects per call when collecting alert histories (Fink route).
+  history_chunk_size: 1000
+
+lightcurves:
+  id_batch_size: 5000
+  include_forced_photometry: true
+  include_non_detections: true
+  bands: ["u", "g", "r", "i", "z", "y"]
+  max_epochs: 256
+
+# ---------------------------------------------------------------------
+# Part C: the data of every Set B object.
+#   lightcurves  one table of alerts (time, band, fluxes, position)
+#   full         light curves, full alert records and the stamp triplets
+# ---------------------------------------------------------------------
+partc:
+  lightcurve_route: pittgoogle # pittgoogle | fink | alerce | babamul
+  # Stamp route. `fink` sends one request per alert: small sets only.
+  # `pittgoogle` reads a requester-pays bucket (see `cutouts`).
+  full_route: lasair # lasair | babamul | alerce | fink | pittgoogle
+  # Alerts for which Lasair has no image, and the next alert of the same
+  # object, are fetched from ALeRCE instead (alerce | none).
+  lasair_fallback: alerce
+  # ALeRCE's and Babamul's stamp files also carry the uncertainty, mask and
+  # PSF images.
+  alerce_extra_layers: true
+  # The ALeRCE stamp route is slow (three paced requests per alert) and
+  # refuses more alerts than this per run.
+  alerce_max_alerts_per_run: 2000
+  # "all", or an integer: the first N alerts of each object.
+  epochs_per_object: all
+  # Ask for every date the archive holds, not only the span recorded in
+  # Set B; a narrower window cuts early alerts off a light curve.
+  full_history: true
+  max_workers: 8
+  retries: 3
+  fink_chunk_size: 1000
+  # Lasair stamp route.
+  lasair_stamp_url: https://lasair.lsst.ac.uk/fits
+  lasair_max_workers: 16 # connections held open at once
+  lasair_timeout_s: 60
+  lasair_retry_pause_s: 2 # first pause before a retry; each later one 3x longer
+
+cutouts:
+  # Pitt-Google's bucket of alert files (one Avro file per alert, stamps
+  # inside). Requester pays.
+  bucket: pitt-alert-broker-lsst_alerts
+  max_workers: 16
+  skip_existing: true
+  n_pairs_in_notebook: 5
+  planes: ["science", "template", "difference"]
+
+# ---------------------------------------------------------------------
+# ANTARES: no account. Used by `lenssn annotate-setb`.
+# ---------------------------------------------------------------------
+antares:
+  base_url: https://api.antares.noirlab.edu/v2
+  timeout_s: 120
+  ids_per_search: 500 # Rubin object ids per search
+  min_interval_s: 0.5 # pause between requests
+  retries: 3
+  retry_pause_s: 2
+
+# ---------------------------------------------------------------------
+# `lenssn count-alerts`: how many alerts LSST sent between two times,
+# asked of Pitt-Google, Fink and Lasair separately.
+# ---------------------------------------------------------------------
+alert_counts:
+  pittgoogle_publish_lag_days: 7 # read alerts published up to 7 d after the window
+  fink_attempts: 2 # per night, before reporting it unavailable
+  fink_retry_pause_s: 10
+  max_window_days: 400
+
+# ---------------------------------------------------------------------
+# Optional pair-level scores (lenssn/stage3b_physics.py). Scores only,
+# never cuts.
+# ---------------------------------------------------------------------
+physics:
+  colour_consistency:
+    max_phase_offset_days: 5.0
+  shape_similarity:
+    delay_grid_min_days: -100.0
+    delay_grid_max_days: 100.0
+    delay_grid_step_days: 0.5
+  flux_ratio:
+    min: 0.05
+    max: 20.0
+
+logging:
+  level: INFO
+  run_log: data/logs/runs.jsonl

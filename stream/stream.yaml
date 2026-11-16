@@ -1,0 +1,54 @@
+# Settings of the stream pipeline (stream/lsn_stream.py).
+# The filter, the search radius and the time gap are not repeated here: they
+# are read from config/pipeline.yaml, so the two pipelines cannot drift apart.
+
+trigger:
+  # Which stream says "this object has a new alert": lasair | fink
+  broker: lasair
+  # The topic to listen to.
+  #   lasair: one topic per saved filter, named lasair_<user id><filter name>
+  #           (see docs/lasair_stream_filter.md).
+  #   fink:   e.g. fink_extragalactic_new_candidate_lsst; read with the
+  #           registration in ~/.finkclient/lsst_credentials.yml.
+  topic: null
+  # The place in the stream is remembered under this name (follow mode only).
+  # Changing it starts again from `start`.
+  group_id: lenssn-stream-v1
+  # Where a new group starts: latest (only what arrives from now on) or
+  # earliest (everything the broker still holds).
+  start: latest
+
+batch:
+  # A batch is closed after this many seconds of stream time ...
+  seconds: 300
+  # ... or when it holds this many distinct objects, whichever comes first.
+  max_objects: 2000
+  # Follow mode: how long to wait for a message before checking the clock.
+  poll_seconds: 5
+
+part_a:
+  # A Lasair topic that carries the filter's columns is filtered locally with
+  # no request to Lasair. Any other topic needs a look-up at Lasair: this
+  # many object ids per call (Lasair refuses a condition longer than 4,096
+  # characters, about 170 ids), and at most this many calls per batch
+  # (Lasair allows 100 an hour).
+  lookup_ids_per_call: 150
+  lookup_max_calls_per_batch: 10
+
+part_b:
+  # babamul | fink
+  route: babamul
+  # object (Method 1) | alert (Method 2). Through Babamul only Method 2 is
+  # exact: its object position is that of the first alert.
+  spatial_method: alert
+
+part_c:
+  # Light curves and stamps of every Set B object of the batch: babamul | none
+  route: babamul
+  # Stamps are kept in one folder shared by all batches, so an alert already
+  # on disk is not fetched again.
+  stamps: true
+
+output:
+  # Under the repository's data/ folder.
+  dir: data/stream
