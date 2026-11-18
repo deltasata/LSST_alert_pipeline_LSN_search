@@ -16,6 +16,7 @@ db-dtypes>=1.7
 
 # astronomy / geometry
 astropy>=8.0
+scipy          # astropy.cosmology integrals need it
 hpgeom
 
 # tables and numerics

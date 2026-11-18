@@ -1,5 +1,13 @@
 # lenssn
 
+[![tests](https://github.com/deltasata/LSST_alert_pipeline_LSN_search/actions/workflows/ci.yml/badge.svg)](https://github.com/deltasata/LSST_alert_pipeline_LSN_search/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**In short:** a production data pipeline for a rare-event search in the Rubin Observatory LSST
+survey (~10M alerts per night). It pulls events from six external data providers through REST
+APIs and Kafka streams, cross-matches them in space and time with SQL that runs on both BigQuery
+and DuckDB, and stores the complete time series and image stamps as Parquet. Typed config, a CLI,
+cost guards on BigQuery, and 500+ automated tests (pytest, ruff, mypy) that run on every push.
+
 Collects the Rubin/LSST DIAObjects relevant to a search for gravitationally
 lensed supernovae and other lensed transients, together with their complete
 alert data: photometry, timestamps, DIASource records and the time series of

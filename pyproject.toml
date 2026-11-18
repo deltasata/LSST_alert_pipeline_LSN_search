@@ -21,6 +21,7 @@ dependencies = [
   "google-cloud-storage>=3.13",
   "db-dtypes>=1.7",
   "astropy>=8.0",
+  "scipy",  # astropy.cosmology integrals need it
   "hpgeom",
   "pandas>=2.2",
   "pyarrow>=25.0",
