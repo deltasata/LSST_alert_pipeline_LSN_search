@@ -70,6 +70,7 @@ class CostGuardConfig(_Base):
 
     max_gb_scanned: float = Field(gt=0)
     monthly_budget_gb: float = Field(gt=0)
+    daily_budget_gb: float | None = Field(default=None, gt=0)
     ledger_path: Path
     usd_per_tib: float = Field(gt=0)
 
@@ -341,20 +342,31 @@ class SherlockFilterConfig(_Base):
     host_sep_arcsec_min: float = Field(ge=0)
     host_sep_arcsec_max: float = Field(gt=0)
     #: Source of the detection count for the ``n_dia_sources_min`` cut.
+    #: "pittgoogle": each object's alerts observed up to the end of the window,
+    #: counted over the whole Pitt-Google archive (Babamul when Pitt-Google
+    #: cannot answer); objects without a Sherlock row are kept, with no class;
+    #: only objects with an alert inside the window (see ``lenssn.parta``).
     #: "lasair": Lasair's column, which is Rubin's own counter and runs low
     #: for objects seen in back-to-back visits. "alerce": an object below the
     #: cut at Lasair is kept if ALeRCE, which counts the alerts themselves,
-    #: has enough.
-    detection_count_from: str = "lasair"
+    #: has enough. With "lasair" and "alerce", objects without a Sherlock row
+    #: are left out.
+    detection_count_from: str = "pittgoogle"
     #: Lasair calls the recount may use, out of 100 calls per hour.
     recount_call_limit: int = Field(default=60, ge=1, le=100)
+    #: "pittgoogle" only: objects first detected up to this many days before
+    #: the window are kept too, if they have an alert inside the window.
+    lookback_days: float = Field(default=0.0, ge=0)
+    #: "pittgoogle" only: Lasair calls one Set A may use, out of 100 per hour.
+    lasair_call_limit: int = Field(default=60, ge=2, le=100)
 
     @field_validator("detection_count_from")
     @classmethod
     def _known_count_source(cls, value: str) -> str:
-        if value not in {"lasair", "alerce"}:
+        known = {"pittgoogle", "lasair", "alerce"}
+        if value not in known:
             raise ValueError(
-                f"sherlock_filter.detection_count_from {value!r} not one of ['alerce', 'lasair']"
+                f"sherlock_filter.detection_count_from {value!r} not one of {sorted(known)}"
             )
         return value
 
@@ -518,8 +530,9 @@ class PartCConfig(_Base):
     #: "alerce" or "babamul".
     lightcurve_route: str = "pittgoogle"
     #: Broker for the stamps: "lasair" (three image links per alert, no
-    #: token), "fink" (one call per alert), "pittgoogle" (one alert file per
-    #: alert from a requester-pays bucket), "alerce" or "babamul".
+    #: token), "ampel" (one request per alert, no token), "fink" (one call per
+    #: alert), "pittgoogle" (one alert file per alert from a requester-pays
+    #: bucket), "alerce" or "babamul".
     full_route: str = "lasair"
     #: "all" for the whole stamp series, or an integer for the first N detections.
     epochs_per_object: int | str = "all"
@@ -541,6 +554,14 @@ class PartCConfig(_Base):
     lasair_timeout_s: float = Field(default=60.0, gt=0)
     #: Lasair stamp route: first pause before a retry; each later one is 3x longer.
     lasair_retry_pause_s: float = Field(default=2.0, ge=0)
+    #: AMPEL stamp route: the archive's address.
+    ampel_stamp_url: str = "https://lsst-archive.ampel.zeuthen.desy.de/api/lsst/archive/v1"
+    #: AMPEL stamp route: requests at once.
+    ampel_max_workers: int = Field(default=4, ge=1, le=64)
+    #: AMPEL stamp route: seconds to wait for one alert's images.
+    ampel_timeout_s: float = Field(default=120.0, gt=0)
+    #: AMPEL stamp route: first pause before a retry; each later one is 3x longer.
+    ampel_retry_pause_s: float = Field(default=2.0, ge=0)
 
     #: Lasair stamp route: where to ask for the alerts Lasair has no image
     #: for. "alerce" or "none".
@@ -565,10 +586,10 @@ class PartCConfig(_Base):
     @field_validator("full_route")
     @classmethod
     def _known_stamp_route(cls, value: str) -> str:
-        if value not in {"pittgoogle", "fink", "lasair", "alerce", "babamul"}:
+        if value not in {"pittgoogle", "fink", "lasair", "ampel", "alerce", "babamul"}:
             raise ValueError(
                 f"partc.full_route {value!r} not one of "
-                f"['alerce', 'babamul', 'fink', 'lasair', 'pittgoogle']"
+                f"['alerce', 'ampel', 'babamul', 'fink', 'lasair', 'pittgoogle']"
             )
         return value
 

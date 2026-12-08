@@ -207,7 +207,9 @@ def test_a_failed_bundle_is_counted_and_part_b_refuses_to_continue(cfg: Pipeline
     def answer(query: str) -> Reply:
         if "CIRCLE" in query:
             return Reply(503, "down")
-        return Reply(text="diaobjectid,diasourceid,midpointmjdtai,ra,dec\n")
+        return Reply(
+            text="diaobjectid,diasourceid,midpointmjdtai,ra,dec\n100,1000,61340.0,10.0,0.0\n"
+        )
 
     set_a = pd.DataFrame(
         {

@@ -153,6 +153,17 @@ def read_ledger(config: PipelineConfig) -> list[dict[str, Any]]:
     return entries
 
 
+def daily_bytes_used(config: PipelineConfig, *, day: str | None = None) -> int:
+    """Bytes scanned on one UTC day (``YYYY-MM-DD``); only ``executed`` entries count."""
+    target = day or datetime.now(UTC).date().isoformat()
+    total = 0
+    for entry in read_ledger(config):
+        if entry.get("status") != "executed" or not str(entry.get("ts_utc", "")).startswith(target):
+            continue
+        total += int(entry.get("bytes_billed") or entry.get("bytes_estimated") or 0)
+    return total
+
+
 def monthly_bytes_used(config: PipelineConfig, *, month: str | None = None) -> int:
     """Bytes scanned this month; only ``executed`` entries count."""
     target = month or _month_key()
@@ -341,6 +352,17 @@ def run_query(
             f"mean it -- the free tier is ~1 TiB/month."
         )
 
+    # 1b. Daily budget already spent.
+    daily_bytes = int(guard.daily_budget_gb * GIB) if guard.daily_budget_gb else None
+    used_today = daily_bytes_used(config) if daily_bytes is not None else 0
+    if daily_bytes is not None and used_today >= daily_bytes:
+        record("refused", reason="daily budget already spent", bytes_used_today=used_today)
+        raise BudgetExceededError(
+            f"daily BigQuery budget is spent: {used_today / GIB:.2f} GiB used of "
+            f"{guard.daily_budget_gb:g} GiB today (UTC). Raise "
+            f"bigquery.cost_guard.daily_budget_gb or wait for the next day."
+        )
+
     # 2. Static rules. A refusal is recorded too: the ledger lists every attempt.
     try:
         validate_sql(sql, config=config, require_partition_filter=require_partition_filter)
@@ -390,6 +412,20 @@ def run_query(
             f"query would scan {estimated_gib:.2f} GiB, taking {month} to "
             f"{(used + estimated) / GIB:.2f} GiB against a budget of "
             f"{guard.monthly_budget_gb:g} GiB."
+        )
+
+    # 6. Daily budget including this query.
+    if daily_bytes is not None and used_today + estimated > daily_bytes:
+        record(
+            "refused",
+            reason="would exceed daily budget",
+            bytes_estimated=estimated,
+            bytes_used_today=used_today,
+        )
+        raise BudgetExceededError(
+            f"query would scan {estimated_gib:.2f} GiB, taking today (UTC) to "
+            f"{(used_today + estimated) / GIB:.2f} GiB against a daily budget of "
+            f"{guard.daily_budget_gb:g} GiB."
         )
 
     if dry_run_only:

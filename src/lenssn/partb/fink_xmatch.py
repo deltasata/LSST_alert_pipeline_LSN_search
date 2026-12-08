@@ -86,14 +86,16 @@ def write_catalogue(
 
     pair = config.pair_search
     radius = pair.radius_arcsec + config.associate.alert_buffer_arcsec
-    first = float(pd.to_numeric(set_a["firstDiaSourceMjdTai"], errors="coerce").min())
-    last = float(pd.to_numeric(set_a["lastDiaSourceMjdTai"], errors="coerce").max())
+    _, t2 = associate.set_a_window(set_a)
     plan = {
         "catalogue": str(destination),
         "rows": len(frame),
         "submit_at": SUBMIT_URL,
         "radius_arcsec": radius,
-        "mjd_range_to_request": [round(first - pair.time_gap_days_max, 3), round(last, 3)],
+        "mjd_range_to_request": [
+            None,
+            None if t2 >= associate.OPEN_END_MJD else round(t2, 3),
+        ],
         "upload_formats_accepted": list(ACCEPTED_UPLOAD_FORMATS),
         "column_mapping": (
             "the form asks which column is RA, which is Dec (both J2000 degrees) "
@@ -199,6 +201,13 @@ class FinkXmatchPartB:
         anchors = {int(i) for i in set_a["diaObjectId"]}
 
         detections = detections.drop_duplicates(subset=["diaObjectId", "diaSourceId"])
+        try:
+            _, t2 = associate.set_a_window(set_a)
+            window = associate.window_stats(set_a)
+        except ValueError as exc:
+            raise PartBError(str(exc)) from exc
+        delivered = len(detections)
+        detections = associate.alerts_up_to(detections, t2)
         objects, photometry = _objects_from_delivery(detections, set_a, method=method)
 
         links = associate.spatial_links(
@@ -209,7 +218,9 @@ class FinkXmatchPartB:
             radius_arcsec_min=pair.radius_arcsec_min,
             anchors=anchors,
         )
-        links = associate.apply_temporal(links, objects, time_window_days=pair.time_gap_days_max)
+        links = associate.apply_temporal(
+            links, objects, time_window_days=pair.time_gap_days_max, anchors=anchors
+        )
         groups = associate._build_groups(objects, links, method=method, anchors=anchors)
         set_b = associate.assemble_setb(set_a, objects, links, method=method)
 
@@ -217,11 +228,13 @@ class FinkXmatchPartB:
             "backend": self.name,
             "method": method,
             "candidates": len(set_a),
-            "detections_delivered": len(detections),
+            "detections_delivered": delivered,
+            "detections_up_to_t2": len(detections),
             "objects_retrieved": int(objects["diaObjectId"].nunique()),
             "companions_beyond_set_a": int((~objects["diaObjectId"].isin(anchors)).sum()),
             "pairs": len(links),
             "requests_to_fink": 0,
+            **window,
         }
         stats.update(associate.setb_summary(set_b))
         return PartBResult(setb=set_b, pairs=links, groups=groups, stats=stats)
@@ -232,14 +245,13 @@ def _objects_from_delivery(
 ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """Return the object table and, for Method 2, the detection table.
 
-    Set A keeps its own positions and spans. A companion's object position
-    comes from the delivery's ``diaObject`` fields; Method 1 requires them,
-    because the mean of the detections is a different quantity.
+    Set A keeps its own positions; every span, Set A's included, comes from
+    the delivered detections. A companion's object position comes from the
+    delivery's ``diaObject`` fields; Method 1 requires them, because the mean
+    of the detections is a different quantity.
     """
     keep = ["diaObjectId", "ra", "dec", "firstDiaSourceMjdTai", "lastDiaSourceMjdTai"]
-    a_rows = set_a.drop_duplicates(subset="diaObjectId").copy()
-    if "nDiaSources" not in a_rows.columns:
-        a_rows["nDiaSources"] = 0
+    a_rows = associate.spans_from_alerts(set_a.drop_duplicates(subset="diaObjectId"), detections)
     a_rows = a_rows[[*keep, "nDiaSources"]]
 
     ordered = detections.sort_values("midpointMjdTai")

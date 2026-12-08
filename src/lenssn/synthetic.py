@@ -212,7 +212,7 @@ def make_dataset(
             (3.0, 0.0),  # recovered: close, overlapping in time
             (3.0, 50.0),  # recovered: close, well inside the window
             (8.0, 90.0),  # recovered: still inside 10" and 100 d
-            (0.2, 0.0),  # rejected: below the 0.5" floor (a re-association)
+            (0.2, 0.0),  # recovered unless a lower bound above 0.2" is set
             (12.0, 0.0),  # rejected: outside the 10" radius
             (3.0, 150.0),  # rejected: outside the 100-day window
         ]

@@ -15,12 +15,15 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from lenssn import associate, bulk, checkpoint, partb
+from astropy.time import Time
+
+from lenssn import associate, bulk, checkpoint, parta, partb
+from lenssn.alert_counts import TAI_MINUS_UTC_S
 from lenssn.config import load_config
 from lenssn.logging_utils import configure_logging
 from lenssn.sources.lasair_rest import LasairRestSource
@@ -49,7 +52,7 @@ def main() -> int:
     ap.add_argument(
         "--stamp-route",
         default=None,
-        help="Part C, full product: fink | pittgoogle | lasair. Default: partc.full_route",
+        help="Part C, full product: fink | pittgoogle | lasair | ampel. Default: partc.full_route",
     )
     ap.add_argument(
         "--max-objects", type=int, default=None, help="Part C: first N Set B objects only"
@@ -70,12 +73,31 @@ def main() -> int:
     # ---- Part A: Set A from Lasair -------------------------------------
     seta_path = cfg.paths.candidates / f"seta_{args.night}.parquet"
     if "A" in parts:
-        source = LasairRestSource(cfg)
-        start_mjd, end_mjd = source.default_window_mjd()
+        end_utc = datetime.now(UTC)
+        start_utc = end_utc - timedelta(days=cfg.sherlock_filter.first_detection_within_days)
         if seta_path.is_file() and not args.force:
             print(f"Part A: {seta_path} exists; use --force to refetch")
+        elif cfg.sherlock_filter.detection_count_from == "pittgoogle":
+            frame, summary = parta.build_seta(cfg, start_utc, end_utc)
+            seta_path.parent.mkdir(parents=True, exist_ok=True)
+            frame.to_parquet(seta_path, index=False)
+            print(
+                f"Part A: {len(frame):,} objects (A0 {summary['a0_objects']:,}, "
+                f"{summary['lasair_calls']} Lasair calls) -> {seta_path}"
+            )
         else:
-            frame = source.fetch_candidates(start_mjd=start_mjd, end_mjd=end_mjd)
+            source = LasairRestSource(cfg)
+            tai = TAI_MINUS_UTC_S / 86400.0  # Lasair's times are TAI
+            start_mjd = Time(start_utc).mjd + tai
+            end_mjd = Time(end_utc).mjd + tai
+            if cfg.sherlock_filter.detection_count_from == "alerce":
+                from lenssn.sources.recount import fetch_candidates_recounted
+
+                frame, _ = fetch_candidates_recounted(
+                    cfg, start_mjd=start_mjd, end_mjd=end_mjd, source=source
+                )
+            else:
+                frame = source.fetch_candidates(start_mjd=start_mjd, end_mjd=end_mjd)
             seta_path.parent.mkdir(parents=True, exist_ok=True)
             frame.to_parquet(seta_path, index=False)
             print(f"Part A: {len(frame):,} objects in {source.calls_used} call(s) -> {seta_path}")

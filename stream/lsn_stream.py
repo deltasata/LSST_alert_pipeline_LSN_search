@@ -208,6 +208,9 @@ def build_set_a(
         return empty_candidates(), info | {"set_a": 0}
     frame = pd.DataFrame(kept).rename(columns=COLUMN_MAP)
     frame = normalise(frame, source="stream").drop_duplicates("diaObjectId", ignore_index=True)
+    # Part A's window [T1, T2], which Part B's companion window starts from.
+    frame["window_start_mjd"] = now_mjd - config.sherlock_filter.first_detection_within_days
+    frame["window_end_mjd"] = now_mjd
     return frame, info | {"set_a": len(frame)}
 
 

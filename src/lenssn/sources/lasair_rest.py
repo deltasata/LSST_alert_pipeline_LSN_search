@@ -255,7 +255,16 @@ class LasairRestSource:
             return empty_candidates()
         frame = pd.DataFrame(collected).rename(columns=COLUMN_MAP)
         logger.info("lasair: %d candidates in %d call(s)", len(frame), self.calls_used)
-        return normalise(frame, source=self.name)
+        frame = normalise(frame, source=self.name)
+        if start_mjd is not None:
+            # Part A's window [T1, T2], which Part B's companion window starts from.
+            from lenssn.associate import WINDOW_END, WINDOW_START
+
+            frame[WINDOW_START] = float(start_mjd)
+            frame[WINDOW_END] = float(
+                end_mjd if end_mjd is not None else self.default_window_mjd()[1]
+            )
+        return frame
 
 
 def build(config: PipelineConfig, **_: Any) -> LasairRestSource:

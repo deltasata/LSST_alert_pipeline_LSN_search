@@ -367,6 +367,42 @@ def search(
     typer.secho(f"\nsaved -> {destination}", fg=typer.colors.GREEN)
 
 
+def _mjd(t: Any) -> float:
+    from astropy.time import Time
+
+    return float(Time(t).mjd)
+
+
+def _print_parta(summary: dict[str, Any]) -> None:
+    """The steps of Part A (``lenssn.parta``), one line each."""
+    if summary.get("a00_note"):
+        typer.secho(f"  A00: {summary['a00_note']}", fg=typer.colors.YELLOW)
+    else:
+        typer.echo(
+            f"  A00: {summary['a00_objects']:,} objects with an alert in the window "
+            f"(Pitt-Google, {summary.get('a00_seconds')} s)"
+        )
+    typer.echo(
+        f"  A0:  {summary['a0_objects']:,} objects ({summary['made_with']}); "
+        f"{summary['a0_with_sherlock_row']:,} with a Sherlock row; "
+        f"{summary['lasair_calls']} Lasair calls"
+    )
+    count = summary.get("count") or {}
+    if count:
+        typer.echo(
+            f"  count: {count.get('rule')} by {count.get('broker')}, {count.get('seconds')} s"
+            + (f", {count['bigquery_gib']} GiB" if count.get("bigquery_gib") else "")
+            + (f" ({count['note']})" if count.get("note") else "")
+        )
+    for step in summary.get("removed_by_filter", []):
+        typer.echo(f"    removed by {step['filter']:22s} {step['removed']:>9,}")
+    typer.echo(
+        f"  Set A: {summary['seta_objects']:,} objects "
+        f"({summary['kept_without_sherlock_row']:,} without a Sherlock row), "
+        f"{summary['seconds']} s"
+    )
+
+
 @app.command("build-seta")
 def build_seta(
     config: ConfigOption = None,
@@ -385,8 +421,8 @@ def build_seta(
         str | None,
         typer.Option(
             "--count-from",
-            help="lasair | alerce: whose detection count the 'at least N detections' cut "
-            "uses. Default: sherlock_filter.detection_count_from.",
+            help="pittgoogle | lasair | alerce: whose detection count the 'at least N "
+            "detections' cut uses. Default: sherlock_filter.detection_count_from.",
         ),
     ] = None,
     force: ForceOption = False,
@@ -397,21 +433,25 @@ def build_seta(
     first seen inside it. The window ends at the time of the run, so a
     scheduled run needs no arguments.
     """
-    from datetime import date
+    from datetime import UTC, date, datetime, timedelta
 
+    from lenssn.alert_counts import TAI_MINUS_UTC_S
     from lenssn.logging_utils import stage_run
     from lenssn.sources.lasair_rest import LasairRestSource
 
     cfg = _load(config)
     source = LasairRestSource(cfg)
     count_from = count_from or cfg.sherlock_filter.detection_count_from
-    if count_from not in {"lasair", "alerce"}:
-        typer.secho("--count-from must be lasair or alerce", fg=typer.colors.RED)
+    if count_from not in {"pittgoogle", "lasair", "alerce"}:
+        typer.secho("--count-from must be pittgoogle, lasair or alerce", fg=typer.colors.RED)
         raise typer.Exit(code=1)
 
-    start_mjd, end_mjd = source.default_window_mjd()
-    if days is not None:
-        start_mjd = end_mjd - days
+    end_utc = datetime.now(UTC)
+    start_utc = end_utc - timedelta(
+        days=days if days is not None else cfg.sherlock_filter.first_detection_within_days
+    )
+    # Lasair's times are TAI.
+    start_mjd, end_mjd = (_mjd(t) + TAI_MINUS_UTC_S / 86400.0 for t in (start_utc, end_utc))
 
     today = date.today().isoformat()
     suffix = "csv" if fmt == "csv" else "parquet"
@@ -421,10 +461,19 @@ def build_seta(
         raise typer.Exit(code=0)
 
     typer.secho("Set A window (bounds FIRST detection)", bold=True)
-    typer.echo(f"  MJD {start_mjd:.4f} .. {end_mjd:.4f}  ({end_mjd - start_mjd:g} d)")
+    typer.echo(
+        f"  {start_utc:%Y-%m-%d %H:%M} .. {end_utc:%Y-%m-%d %H:%M} UTC  "
+        f"(MJD TAI {start_mjd:.4f} .. {end_mjd:.4f}, {end_mjd - start_mjd:g} d)"
+    )
 
     with stage_run("build-seta", run_log=cfg.logging.run_log, night=today) as record:
-        if count_from == "alerce":
+        if count_from == "pittgoogle":
+            from lenssn.parta import build_seta as parta_build
+
+            frame, summary = parta_build(cfg, start_utc, end_utc)
+            _print_parta(summary)
+            record.api_calls = summary["lasair_calls"]
+        elif count_from == "alerce":
             from lenssn.sources.recount import fetch_candidates_recounted
 
             frame, recount = fetch_candidates_recounted(
@@ -435,10 +484,11 @@ def build_seta(
                 typer.echo(f"    {key:28s} {value}")
         else:
             frame = source.fetch_candidates(start_mjd=start_mjd, end_mjd=end_mjd)
-        record.api_calls = source.calls_used
+        if count_from != "pittgoogle":
+            record.api_calls = source.calls_used
+            typer.echo(f"  {len(frame):,} objects in {source.calls_used} API call(s)")
         record.rows_out = len(frame)
 
-    typer.echo(f"  {len(frame):,} objects in {source.calls_used} API call(s)")
     if frame.empty:
         typer.secho("  empty Set A -- nothing written.", fg=typer.colors.YELLOW)
         raise typer.Exit(code=0)
@@ -645,8 +695,8 @@ def fetch_data(
         typer.Option(
             "--route",
             help="Where the data comes from: pittgoogle | fink | alerce | babamul. For "
-            "--product full this is the STAMP route (lasair | babamul | alerce | fink | "
-            "pittgoogle); the detection list follows --lightcurve-route.",
+            "--product full this is the STAMP route (lasair | ampel | babamul | alerce | "
+            "fink | pittgoogle); the detection list follows --lightcurve-route.",
         ),
     ] = None,
     lightcurve_route: Annotated[
@@ -675,7 +725,7 @@ def fetch_data(
       forced        forced photometry, one row per measurement (ALeRCE only)
 
     Light curves: Pitt-Google, Fink, ALeRCE or Babamul. Stamps: Lasair (default),
-    Babamul, ALeRCE, Fink or Pitt-Google. See config partc:.
+    AMPEL, Babamul, ALeRCE, Fink or Pitt-Google. See config partc:.
     """
     from datetime import date
 

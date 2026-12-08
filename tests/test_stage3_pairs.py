@@ -128,10 +128,14 @@ def test_eight_arcsec_is_kept_at_the_configured_ten(cfg: PipelineConfig, backend
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_rejects_below_the_lower_radius_bound(cfg: PipelineConfig, backend: str) -> None:
-    """Below 0.5" two objects are one source split by the association, not two images."""
+    """A configured lower bound drops pairs closer than it."""
+    floored = cfg.model_copy(deep=True)
+    floored.pair_search.radius_arcsec_min = 0.5
     frame = two_objects(separation_arcsec=0.2, time_gap_days=0.0)
-    pairs = stage3_pairs.find_pairs(frame, frame, config=cfg, backend=backend)  # type: ignore[arg-type]
+    pairs = stage3_pairs.find_pairs(frame, frame, config=floored, backend=backend)  # type: ignore[arg-type]
     assert pairs.empty
+    kept = stage3_pairs.find_pairs(frame, frame, config=cfg, backend=backend)  # type: ignore[arg-type]
+    assert len(kept) == 1, "with the shipped bound of 0 the 0.2 arcsec pair is kept"
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -309,18 +313,21 @@ def test_local_and_duckdb_agree_on_a_realistic_field(cfg: PipelineConfig) -> Non
 def test_recovers_exactly_the_injected_pairs_that_should_survive(
     cfg: PipelineConfig, backend: str
 ) -> None:
-    """Six pairs injected on either side of both thresholds; exactly the three inside return."""
+    """Six pairs injected on either side of the thresholds; exactly those inside return."""
     pool, truth = synthetic.make_dataset(n_field=400, seed=7)
-    expected = synthetic.expected_recoveries(
-        truth,
-        radius_arcsec_min=cfg.pair_search.radius_arcsec_min,
-        radius_arcsec=cfg.pair_search.radius_arcsec,
-        time_gap_days_max=cfg.pair_search.time_gap_days_max,
-    )
-    assert len(expected) == 3  # checks the synthetic data itself
+    floored = cfg.model_copy(deep=True)
+    floored.pair_search.radius_arcsec_min = 0.5
+    for config, n_expected in ((floored, 3), (cfg, 4)):
+        expected = synthetic.expected_recoveries(
+            truth,
+            radius_arcsec_min=config.pair_search.radius_arcsec_min,
+            radius_arcsec=config.pair_search.radius_arcsec,
+            time_gap_days_max=config.pair_search.time_gap_days_max,
+        )
+        assert len(expected) == n_expected  # checks the synthetic data itself
 
-    pairs = stage3_pairs.find_pairs(pool, pool, config=cfg, backend=backend)  # type: ignore[arg-type]
-    assert pair_keys(pairs) == expected
+        pairs = stage3_pairs.find_pairs(pool, pool, config=config, backend=backend)  # type: ignore[arg-type]
+        assert pair_keys(pairs) == expected
 
 
 def test_recovery_reports_the_injected_separations_accurately(cfg: PipelineConfig) -> None:

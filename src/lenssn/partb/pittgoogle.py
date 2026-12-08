@@ -169,6 +169,14 @@ WHERE kafkaPublishTimestamp >= TIMESTAMP(@start_ts)
   AND kafkaPublishTimestamp <  TIMESTAMP(@end_ts)
   AND healpix9 IN UNNEST(@pixels)
   AND diaObject.diaObjectId IS NOT NULL
+  AND diaSource.midpointMjdTai BETWEEN @lower_mjd AND @upper_mjd
+"""
+
+#: The Set A objects' own alerts: they set Set A's observing spans.
+SETA_ALERTS_SQL = """WITH {alerts}
+SELECT diaObjectId, diaSourceId, midpointMjdTai
+FROM alerts
+WHERE diaObjectId IN UNNEST(@ids)
 """
 
 #: Set A, passed as five parallel array parameters: ids, positions, first and
@@ -223,12 +231,12 @@ objs AS (
 SELECT a.id AS seta_id, b.diaObjectId, b.object_ra, b.object_dec,
        b.first_det AS b_first, b.last_det AS b_last, b.n_det,
        ST_DISTANCE(a.g, b.g) / @m_per_arcsec AS sep_arcsec,
-       GREATEST(0, GREATEST(a.first_mjd, b.first_det) - LEAST(a.last_mjd, b.last_det)) AS gap_days
+       GREATEST(0, a.first_mjd - b.last_det) AS gap_days
 FROM objs b
 JOIN seta a ON ST_DWITHIN(a.g, b.g, @radius_m)
 WHERE b.diaObjectId != a.id
   AND ST_DISTANCE(a.g, b.g) >= @radius_min_m
-  AND GREATEST(0, GREATEST(a.first_mjd, b.first_det) - LEAST(a.last_mjd, b.last_det)) <= @t_days
+  AND GREATEST(0, a.first_mjd - b.last_det) <= @t_days
 """
 
 #: Strategy ``pairs``, Method 2: detections within the radius plus
@@ -275,10 +283,10 @@ pairs AS (
 SELECT p.seta_id, p.diaObjectId,
        i.latest.object_ra AS object_ra, i.latest.object_dec AS object_dec,
        i.b_first, i.b_last, i.n_det, p.sep_arcsec,
-       GREATEST(0, GREATEST(i.a_first, i.b_first) - LEAST(i.a_last, i.b_last)) AS gap_days
+       GREATEST(0, i.a_first - i.b_last) AS gap_days
 FROM pairs p
 JOIN bint i USING (seta_id, diaObjectId)
-WHERE GREATEST(0, GREATEST(i.a_first, i.b_first) - LEAST(i.a_last, i.b_last)) <= @t_days
+WHERE GREATEST(0, i.a_first - i.b_last) <= @t_days
 """
 
 #: Columns returned by the ``pairs`` strategy, for either method.
@@ -328,18 +336,19 @@ def build_sql(
     raise PartBError(f"unknown strategy {strategy!r}; known: {STRATEGIES}")
 
 
-def _window(set_a: pd.DataFrame, config: PipelineConfig) -> tuple[float, float]:
-    """Return Set A's MJD span widened by ``time_gap_days_max`` at each end."""
-    if "firstDiaSourceMjdTai" not in set_a.columns or "lastDiaSourceMjdTai" not in set_a.columns:
-        raise PartBError(
-            "Set A has no firstDiaSourceMjdTai/lastDiaSourceMjdTai, so neither the search "
-            "window nor the time test can be derived. Pass start_mjd/end_mjd explicitly."
-        )
-    t = config.pair_search.time_gap_days_max
-    return (
-        float(set_a["firstDiaSourceMjdTai"].min()) - t,
-        float(set_a["lastDiaSourceMjdTai"].max()) + t,
+def _publish_dates(lower_mjd: float | None, windows: TableWindows) -> tuple[str, str]:
+    """Publish dates to read for alerts observed from ``lower_mjd`` on.
+
+    ``None`` reads from the start of the archive. An alert is published at
+    or after its observation, sometimes much later, so reading runs to
+    tomorrow; the observation time is cut inside the query.
+    """
+    from datetime import date, timedelta
+
+    start = (
+        min(first for first, _ in windows.values()) if lower_mjd is None else _mjd_to_iso(lower_mjd)
     )
+    return start, (date.today() + timedelta(days=2)).isoformat()
 
 
 class PittGooglePartB:
@@ -374,7 +383,7 @@ class PittGooglePartB:
         config: PipelineConfig,
         strategy: str,
         method: str,
-        start_mjd: float,
+        start_mjd: float | None,
         end_mjd: float,
         dry_run_only: bool = False,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -382,21 +391,33 @@ class PittGooglePartB:
 
         pair = config.pair_search
         pixels = search_pixels(set_a, config)
-        start_iso, end_iso = _mjd_to_iso(start_mjd), _mjd_to_iso(end_mjd)
-        tables = table_for_window(start_iso, end_iso, discover_table_windows(config))
-        sql = build_sql(
-            strategy,
-            method,
-            tables,
-            project=config.bigquery.source_project,
-            dataset=config.bigquery.dataset,
-        )
+        windows = discover_table_windows(config)
+        start_iso, end_iso = _publish_dates(start_mjd, windows)
+        tables = table_for_window(start_iso, end_iso, windows)
+        if strategy == "seta_alerts":
+            sql = SETA_ALERTS_SQL.format(
+                alerts=alerts_cte(
+                    tables,
+                    project=config.bigquery.source_project,
+                    dataset=config.bigquery.dataset,
+                )
+            )
+        else:
+            sql = build_sql(
+                strategy,
+                method,
+                tables,
+                project=config.bigquery.source_project,
+                dataset=config.bigquery.dataset,
+            )
         radius = pair.radius_arcsec
         if strategy == "cone" and method == "alert":
             radius += config.associate.alert_buffer_arcsec
         params: dict[str, Any] = {
             "start_ts": start_iso,
             "end_ts": end_iso,
+            "lower_mjd": 0.0 if start_mjd is None else float(start_mjd),
+            "upper_mjd": float(min(end_mjd, associate.OPEN_END_MJD)),
             "pixels": pixels.tolist(),
             "ids": [int(v) for v in set_a["diaObjectId"]],
             "ras": [float(v) for v in set_a["ra"]],
@@ -419,6 +440,8 @@ class PittGooglePartB:
             "pixels": int(pixels.size),
             "tables": tables,
             "window": f"{start_iso}..{end_iso}",
+            "observed_from_mjd": None if start_mjd is None else round(float(start_mjd), 4),
+            "observed_to_mjd": None if end_mjd >= associate.OPEN_END_MJD else float(end_mjd),
         }
         logger.info(
             "pitt-google %s/%s: %d pixels, %s, tables %s (one query)",
@@ -449,7 +472,7 @@ class PittGooglePartB:
         set_a: pd.DataFrame,
         *,
         config: PipelineConfig,
-        start_mjd: float,
+        start_mjd: float | None,
         end_mjd: float,
         dry_run_only: bool = False,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -469,7 +492,7 @@ class PittGooglePartB:
         set_a: pd.DataFrame,
         *,
         config: PipelineConfig,
-        start_mjd: float,
+        start_mjd: float | None,
         end_mjd: float,
         dry_run_only: bool = False,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -484,12 +507,31 @@ class PittGooglePartB:
             dry_run_only=dry_run_only,
         )
 
+    def fetch_set_a_alerts(
+        self,
+        set_a: pd.DataFrame,
+        *,
+        config: PipelineConfig,
+        start_mjd: float | None,
+        end_mjd: float,
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
+        """Fetch the Set A objects' own alerts observed in ``[start_mjd, end_mjd]``
+        (``start_mjd`` None: from the start of the archive)."""
+        return self._query(
+            set_a,
+            config=config,
+            strategy="seta_alerts",
+            method=config.associate.spatial_method,
+            start_mjd=start_mjd,
+            end_mjd=end_mjd,
+        )
+
     def fetch_pairs(
         self,
         set_a: pd.DataFrame,
         *,
         config: PipelineConfig,
-        start_mjd: float,
+        start_mjd: float | None,
         end_mjd: float,
         dry_run_only: bool = False,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -516,7 +558,11 @@ class PittGooglePartB:
     ) -> PartBResult:
         """Build Set B from Set A with the chosen retrieval strategy.
 
-        ``start_mjd``/``end_mjd`` default to Set A's span widened by the time gap.
+        Two queries: the Set A objects' own alerts, which set Set A's
+        observing spans; then the search itself. Both read the alerts
+        observed up to T2, the end of Set A's window, from the start of the
+        archive. ``start_mjd`` sets a lowest observation time instead;
+        ``end_mjd`` replaces T2.
         """
         check_set_a(set_a)
         chosen = strategy or config.partb.pittgoogle.strategy
@@ -526,34 +572,45 @@ class PittGooglePartB:
         pair = config.pair_search
         anchors = {int(i) for i in set_a["diaObjectId"]}
 
-        if start_mjd is None or end_mjd is None:
-            start_mjd, end_mjd = _window(set_a, config)
-        if chosen == "pairs" and (
-            "firstDiaSourceMjdTai" not in set_a.columns
-            or "lastDiaSourceMjdTai" not in set_a.columns
-        ):
-            raise PartBError(
-                "strategy 'pairs' applies the time test in BigQuery and needs Set A's "
-                "firstDiaSourceMjdTai/lastDiaSourceMjdTai"
+        try:
+            _, t2 = associate.set_a_window(set_a)
+        except ValueError as exc:
+            raise PartBError(str(exc)) from exc
+        lower = None if start_mjd is None else float(start_mjd)
+        upper = t2 if end_mjd is None else float(end_mjd)
+        try:
+            own, own_stats = self.fetch_set_a_alerts(
+                set_a, config=config, start_mjd=lower, end_mjd=upper
             )
+        except Exception as exc:
+            if isinstance(exc, PartBError):
+                raise
+            raise PartBUnavailableError(f"Pitt-Google query failed: {exc}") from exc
+        a_rows = _set_a_rows(set_a, own)
+        searched = a_rows[a_rows["firstDiaSourceMjdTai"].notna()]
+        if searched.empty:
+            raise PartBError("no Set A object has an alert up to T2")
 
         fetch = {"pairs": self.fetch_pairs, "cone": self.fetch_cone, "pixels": self.fetch_pixels}[
             chosen
         ]
         try:
-            retrieved, stats = fetch(set_a, config=config, start_mjd=start_mjd, end_mjd=end_mjd)
+            retrieved, stats = fetch(searched, config=config, start_mjd=lower, end_mjd=upper)
         except Exception as exc:
             if isinstance(exc, PartBError):
                 raise
             raise PartBUnavailableError(f"Pitt-Google query failed: {exc}") from exc
+        stats.update(associate.window_stats(set_a))
+        stats["set_a_alerts_query_seconds"] = own_stats.get("query_seconds")
+        stats["set_a_without_alerts"] = int(len(a_rows) - len(searched))
 
         stats["strategy"] = chosen
         stats["method"] = method
         started = time.perf_counter()
         if chosen == "pairs":
-            objects, links = _links_from_pairs(retrieved, set_a)
+            objects, links = _links_from_pairs(retrieved, a_rows)
         else:
-            objects, photometry = _objects_from_rows(retrieved, set_a, method=method)
+            objects, photometry = _objects_from_rows(retrieved, a_rows, method=method)
             links = associate.spatial_links(
                 objects,
                 photometry,
@@ -563,7 +620,7 @@ class PittGooglePartB:
                 anchors=anchors,
             )
             links = associate.apply_temporal(
-                links, objects, time_window_days=pair.time_gap_days_max
+                links, objects, time_window_days=pair.time_gap_days_max, anchors=anchors
             )
 
         groups = associate._build_groups(objects, links, method=method, anchors=anchors)
@@ -592,26 +649,20 @@ _OBJECT_COLUMNS = [
 ]
 
 
-def _set_a_rows(set_a: pd.DataFrame) -> pd.DataFrame:
-    """Return Set A as object rows, with its own positions and spans."""
+def _set_a_rows(set_a: pd.DataFrame, own_alerts: pd.DataFrame) -> pd.DataFrame:
+    """Return Set A as object rows: Set A's positions, spans from its own alerts."""
     rows = set_a.drop_duplicates(subset="diaObjectId").copy()
-    for column in ("firstDiaSourceMjdTai", "lastDiaSourceMjdTai"):
-        if column not in rows.columns:
-            rows[column] = np.nan
-    if "nDiaSources" not in rows.columns:
-        rows["nDiaSources"] = 0
-    return rows[_OBJECT_COLUMNS]
+    return associate.spans_from_alerts(rows, own_alerts)[_OBJECT_COLUMNS]
 
 
 def _objects_from_rows(
-    rows: pd.DataFrame, set_a: pd.DataFrame, *, method: str
+    rows: pd.DataFrame, a_rows: pd.DataFrame, *, method: str
 ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """Return the object table and, for Method 2, the detection table.
 
     A companion gets its latest object position and the span and number of its
-    detections. Set A objects keep Set A's own values and are always present.
+    detections. Set A objects keep ``a_rows`` and are always present.
     """
-    a_rows = _set_a_rows(set_a)
     if rows.empty:
         return a_rows, (rows if method == "alert" else None)
     det = rows.drop_duplicates(subset=["diaObjectId", "diaSourceId"]).sort_values("midpointMjdTai")
@@ -633,10 +684,9 @@ def _objects_from_rows(
 
 
 def _links_from_pairs(
-    pairs: pd.DataFrame, set_a: pd.DataFrame
+    pairs: pd.DataFrame, a_rows: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Convert pairs returned by BigQuery to an object table and a link table."""
-    a_rows = _set_a_rows(set_a)
     if pairs.empty:
         links = associate._empty_links().assign(time_gap_days=pd.Series(dtype="float64"))
         return a_rows, links

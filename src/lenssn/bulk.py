@@ -29,9 +29,9 @@ logger = get_logger("bulk")
 
 PRODUCTS: tuple[str, ...] = ("lightcurves", "full", "forced")
 ROUTES: tuple[str, ...] = ("pittgoogle", "fink", "alerce", "babamul")
-#: Where the stamps can come from. Lasair serves images only, so it is a
-#: stamp route and not a light-curve route.
-STAMP_ROUTES: tuple[str, ...] = ("pittgoogle", "fink", "lasair", "alerce", "babamul")
+#: Where the stamps can come from. Lasair and AMPEL serve images only here, so
+#: they are stamp routes and not light-curve routes.
+STAMP_ROUTES: tuple[str, ...] = ("pittgoogle", "fink", "lasair", "ampel", "alerce", "babamul")
 #: Forced photometry: one row per measurement (ALeRCE route).
 FORCED_COLUMNS = [
     "diaObjectId",
@@ -624,6 +624,95 @@ def stamps_lasair(
     return stats
 
 
+def stamps_ampel(
+    detections: pd.DataFrame,
+    *,
+    client: Any,
+    out_dir: Path,
+    max_workers: int = 4,
+    force: bool = False,
+    progress: bool = True,
+) -> dict[str, Any]:
+    """Science/template/difference stamps for every detection, from AMPEL's archive.
+
+    One request per detection. A detection AMPEL does not hold is counted with
+    that reason. If AMPEL refuses (HTTP 401, 403 or 429) no further alert is
+    requested; a re-run resumes from there.
+    """
+    from lenssn.ampel_stamps import AmpelRefusedError, AmpelStampError
+
+    out_dir = Path(out_dir)
+    stats: dict[str, Any] = {"requested": 0, "written": 0, "skipped": 0, "failed": 0}
+    todo = []
+    for row in detections.itertuples(index=False):
+        stats["requested"] += 1
+        destination = stamp_path(out_dir, int(row.diaObjectId), int(row.diaSourceId))
+        if destination.is_file() and not force:
+            stats["skipped"] += 1
+            continue
+        todo.append((row, destination))
+
+    reasons: collections.Counter[str] = collections.Counter()
+    lacking_ids: list[int] = []
+    refused = threading.Event()
+
+    def one(item: tuple[Any, Path]) -> bool:
+        row, destination = item
+        if refused.is_set():
+            reasons["not asked for: AMPEL had refused"] += 1
+            return False
+        try:
+            planes = client.fetch_triplet(int(row.diaSourceId))
+        except AmpelRefusedError as exc:
+            if not refused.is_set():
+                logger.error("AMPEL refused (%s); no further alerts will be asked for", exc)
+            refused.set()
+            reasons[f"AMPEL refused (HTTP {exc.status})"] += 1
+            return False
+        except AmpelStampError as exc:
+            if exc.missing:
+                reasons["AMPEL has no image for this alert"] += 1
+                lacking_ids.append(int(row.diaSourceId))
+            elif exc.status is None or exc.status >= 500:
+                reasons["AMPEL error, worth re-running"] += 1
+            else:
+                reasons[f"AMPEL HTTP {exc.status}"] += 1
+            logger.warning("stamps failed for %s: %s", int(row.diaSourceId), exc)
+            return False
+        _write_stamps(
+            destination,
+            planes,
+            diaObjectId=int(row.diaObjectId),
+            diaSourceId=int(row.diaSourceId),
+            midpointMjdTai=float(row.midpointMjdTai),
+            band=str(row.band),
+        )
+        return True
+
+    started = time.perf_counter()
+    iterator: Any
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        iterator = pool.map(one, todo)
+        if progress:
+            from tqdm import tqdm
+
+            iterator = tqdm(iterator, total=len(todo), desc="stamps", unit="det")
+        for ok in iterator:
+            stats["written" if ok else "failed"] += 1
+    stats["seconds"] = round(time.perf_counter() - started, 1)
+    stats["refused"] = refused.is_set()
+    if reasons:
+        stats["failure_reasons"] = dict(reasons)
+        stats["lacking_alerts"] = sorted(lacking_ids)
+        logger.warning(
+            "%d stamp(s) not written: %s -- re-running the same command retries only these",
+            stats["failed"],
+            dict(reasons),
+        )
+    logger.info("stamps via ampel: %s", stats)
+    return stats
+
+
 def stamps_alerce(
     detections: pd.DataFrame,
     *,
@@ -974,6 +1063,17 @@ def download_full_alerts(
             except Exception as exc:  # the fallback must not cost the main run
                 logger.warning("ALeRCE fallback for %d alerts failed: %s", len(missing), exc)
                 stats["stamps_fallback_alerce"] = {"error": str(exc)[:200]}
+    elif route == "ampel":
+        from lenssn.ampel_stamps import AmpelStampClient
+
+        stats["stamps"] = stamps_ampel(
+            chosen,
+            client=stamp_client or AmpelStampClient.from_config(config),
+            out_dir=stamps_dir,
+            max_workers=config.partc.ampel_max_workers,
+            force=force,
+            progress=progress,
+        )
     elif route == "babamul":
         settings = config.pool.babamul
         stats["stamps"] = stamps_babamul(

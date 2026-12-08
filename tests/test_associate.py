@@ -60,44 +60,60 @@ def alerts(spec: dict[int, list[tuple[float, float, float]]]) -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------
-# temporal: ranges, not individual alert times
+# temporal: the companion's last alert against the Set A object's first
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("a", "b", "expected"),
+    ("first_x", "last_y", "expected"),
     [
-        ((100.0, 200.0), (150.0, 250.0), 0.0),  # overlapping
-        ((100.0, 300.0), (150.0, 160.0), 0.0),  # one contains the other
-        ((100.0, 200.0), (200.0, 300.0), 0.0),  # touching
-        ((100.0, 200.0), (260.0, 300.0), 60.0),  # disjoint
-        ((260.0, 300.0), (100.0, 200.0), 60.0),  # symmetric
+        (100.0, 40.0, 60.0),  # companion last seen 60 d before X's first alert
+        (100.0, 100.0, 0.0),  # on the same day
+        (100.0, 300.0, 0.0),  # companion still seen after X's first alert
     ],
 )
-def test_interval_gap_is_range_vs_range(
-    a: tuple[float, float], b: tuple[float, float], expected: float
+def test_companion_gap_is_first_of_x_minus_last_of_y(
+    first_x: float, last_y: float, expected: float
 ) -> None:
-    assert associate.interval_gap_days(a[0], a[1], b[0], b[1]) == pytest.approx(expected)
+    assert associate.companion_gap_days(first_x, last_y) == pytest.approx(expected)
 
 
-def test_ranges_within_window_associate(cfg: PipelineConfig) -> None:
-    """Ranges 30 d apart with a 100 d window are associated."""
+def test_companion_seen_within_the_lookback_associates(cfg: PipelineConfig) -> None:
+    """Companion last seen 70 d before the Set A object's first alert: kept."""
     ra, dec = 150.0, 2.0
     p2 = offset(ra, dec, 3.0)
-    table = objects({1: (ra, dec, 60000.0, 60050.0), 2: (p2[0], p2[1], 60080.0, 60120.0)})
-    setb, links = associate.associate(table, config=cfg, method="object")
+    table = objects({1: (ra, dec, 60100.0, 60150.0), 2: (p2[0], p2[1], 60000.0, 60030.0)})
+    setb, links = associate.associate(table, config=cfg, method="object", anchors={1})
     assert len(links) == 1
-    assert links["time_gap_days"].iloc[0] == pytest.approx(30.0)
+    assert links["time_gap_days"].iloc[0] == pytest.approx(70.0)
     assert len(setb) == 1 and setb.iloc[0]["n_objects"] == 2
 
 
-def test_ranges_beyond_window_do_not_associate(cfg: PipelineConfig) -> None:
+def test_companion_seen_only_before_the_lookback_does_not_associate(cfg: PipelineConfig) -> None:
     ra, dec = 150.0, 2.0
     p2 = offset(ra, dec, 3.0)
-    table = objects({1: (ra, dec, 60000.0, 60050.0), 2: (p2[0], p2[1], 60400.0, 60450.0)})
-    setb, links = associate.associate(table, config=cfg, method="object")
+    table = objects({1: (ra, dec, 60400.0, 60450.0), 2: (p2[0], p2[1], 60000.0, 60050.0)})
+    setb, links = associate.associate(table, config=cfg, method="object", anchors={1})
     assert links.empty
-    assert len(setb) == 2 and not setb["is_matched"].any()
+    assert len(setb) == 1 and not setb["is_matched"].any()
+
+
+def test_companion_seen_long_after_the_set_a_object_associates(cfg: PipelineConfig) -> None:
+    """No limit after X's first alert other than T2: 950 d later is kept."""
+    ra, dec = 150.0, 2.0
+    p2 = offset(ra, dec, 3.0)
+    table = objects({1: (ra, dec, 60000.0, 60050.0), 2: (p2[0], p2[1], 61000.0, 61010.0)})
+    _, links = associate.associate(table, config=cfg, method="object", anchors={1})
+    assert len(links) == 1 and links["time_gap_days"].iloc[0] == 0.0
+
+
+def test_two_set_a_objects_pass_if_either_way_round_passes(cfg: PipelineConfig) -> None:
+    """Both in Set A: object 2 has an alert after object 1's first one, so kept."""
+    ra, dec = 150.0, 2.0
+    p2 = offset(ra, dec, 3.0)
+    table = objects({1: (ra, dec, 60000.0, 60010.0), 2: (p2[0], p2[1], 61000.0, 61010.0)})
+    _, links = associate.associate(table, config=cfg, method="object", anchors={1, 2})
+    assert len(links) == 1 and links["time_gap_days"].iloc[0] == 0.0
 
 
 def test_sparse_epochs_inside_overlapping_ranges_still_associate(cfg: PipelineConfig) -> None:
@@ -118,8 +134,8 @@ def test_sparse_epochs_inside_overlapping_ranges_still_associate(cfg: PipelineCo
 def test_spatially_close_but_temporally_far_is_rejected(cfg: PipelineConfig) -> None:
     ra, dec = 150.0, 2.0
     p2 = offset(ra, dec, 1.0)
-    table = objects({1: (ra, dec, 60000.0, 60010.0), 2: (p2[0], p2[1], 61000.0, 61010.0)})
-    _, links = associate.associate(table, config=cfg, method="object")
+    table = objects({1: (ra, dec, 61000.0, 61010.0), 2: (p2[0], p2[1], 60000.0, 60010.0)})
+    _, links = associate.associate(table, config=cfg, method="object", anchors={1})
     assert links.empty
 
 
@@ -223,10 +239,10 @@ def test_alert_method_still_applies_the_temporal_rule(cfg: PipelineConfig) -> No
     """A pair close in position under Method 2 is still rejected on time."""
     ra, dec = 150.0, 2.0
     near = offset(ra, dec, 2.0)
-    table = objects({1: (ra, dec, 60000.0, 60010.0), 2: (near[0], near[1], 61000.0, 61010.0)})
-    photometry = alerts({1: [(ra, dec, 60000.0)], 2: [(near[0], near[1], 61000.0)]})
-    _, links = associate.associate(table, photometry, config=cfg, method="alert")
-    assert links.empty, "ranges are ~1000 d apart"
+    table = objects({1: (ra, dec, 61000.0, 61010.0), 2: (near[0], near[1], 60000.0, 60010.0)})
+    photometry = alerts({1: [(ra, dec, 61000.0)], 2: [(near[0], near[1], 60000.0)]})
+    _, links = associate.associate(table, photometry, config=cfg, method="alert", anchors={1})
+    assert links.empty, "companion last seen ~990 d before the Set A object's first alert"
 
 
 def test_alert_method_requires_photometry(cfg: PipelineConfig) -> None:
@@ -291,8 +307,8 @@ def test_every_object_appears_exactly_once(cfg: PipelineConfig) -> None:
 def test_group_carries_time_delay_and_separation(cfg: PipelineConfig) -> None:
     ra, dec = 150.0, 2.0
     p2 = offset(ra, dec, 5.0)
-    table = objects({1: (ra, dec, 60000.0, 60050.0), 2: (p2[0], p2[1], 60080.0, 60120.0)})
-    setb, _ = associate.associate(table, config=cfg, method="object")
+    table = objects({1: (ra, dec, 60150.0, 60200.0), 2: (p2[0], p2[1], 60080.0, 60120.0)})
+    setb, _ = associate.associate(table, config=cfg, method="object", anchors={1})
     row = setb.iloc[0]
     assert row["min_separation_arcsec"] == pytest.approx(5.0, abs=0.02)
     assert row["max_time_gap_days"] == pytest.approx(30.0)
@@ -347,6 +363,17 @@ class _FakePool:
 
         self.capabilities = PoolCapabilities(bulk_window=False, cone=True)
         self._db = database
+        if photometry is None:
+            # One alert at each end of every object's span, at its position.
+            photometry = alerts(
+                {
+                    int(r.diaObjectId): [
+                        (r.ra, r.dec, r.firstDiaSourceMjdTai),
+                        (r.ra, r.dec, r.lastDiaSourceMjdTai),
+                    ]
+                    for r in database.itertuples(index=False)
+                }
+            )
         self._phot = photometry
         self.cone_calls: list[tuple[float, float, float]] = []
         self.history_calls: list[list[int]] = []
@@ -627,3 +654,68 @@ def test_assemble_setb_never_loses_a_set_a_object(cfg: PipelineConfig) -> None:
     )
     setb = associate.assemble_setb(set_a, set_a.iloc[:0], associate._empty_links(), method="alert")
     assert len(setb) == 1 and setb.iloc[0]["set_tag"] == "Y" and setb.iloc[0]["in_set_a"]
+
+
+# --------------------------------------------------------------------------
+# which alerts every route uses: all alerts up to T2
+# --------------------------------------------------------------------------
+
+
+def test_spans_come_from_the_alerts_not_from_the_object_record() -> None:
+    table = objects({1: (150.0, 2.0, 61344.0, 61356.0), 2: (150.0, 2.0, 61000.0, 61001.0)})
+    out = associate.spans_from_alerts(table, alerts({1: [(150.0, 2.0, 61350.0)]}))
+    row1, row2 = out.iloc[0], out.iloc[1]
+    assert row1["firstDiaSourceMjdTai"] == row1["lastDiaSourceMjdTai"] == 61350.0
+    assert row1["nDiaSources"] == 1
+    assert np.isnan(row2["firstDiaSourceMjdTai"]) and row2["nDiaSources"] == 0
+
+
+def test_set_a_span_starts_at_its_earliest_alert_even_before_t1(cfg: PipelineConfig) -> None:
+    """X's earliest alert counts even if older than T1; alerts after T2 do not."""
+    ra, dec = 150.0, 2.0
+    database = objects({1: (ra, dec, 61344.0, 61356.0)})
+    database = database.assign(window_start_mjd=61340.0, window_end_mjd=61360.0)
+    photometry = alerts({1: [(ra, dec, 61300.0), (ra, dec, 61344.0), (ra, dec, 61400.0)]})
+    objs, _, _, stats = associate.search_around_candidates(
+        database, _FakePool(database, photometry), config=with_method(cfg, "object")
+    )
+    row = objs.set_index("diaObjectId").loc[1]
+    assert row["firstDiaSourceMjdTai"] == 61300.0
+    assert row["lastDiaSourceMjdTai"] == 61344.0 and row["nDiaSources"] == 2
+    assert stats["window_t2_mjd"] == 61360.0
+
+
+def test_an_old_close_alert_pair_links_if_the_companion_is_seen_later(
+    cfg: PipelineConfig,
+) -> None:
+    """Method 2: the close alert pair may be old, if the companion has an alert
+    between X's first alert - 100 d and T2."""
+    ra, dec = 150.0, 2.0
+    near, far = offset(ra, dec, 1.0), offset(ra, dec, 20.0)
+    database = objects({1: (ra, dec, 61344.0, 61356.0), 2: (near[0], near[1], 61000.0, 61350.0)})
+    database = database.assign(window_start_mjd=61340.0, window_end_mjd=61360.0)
+    photometry = alerts(
+        {
+            1: [(ra, dec, 61344.0), (ra, dec, 61356.0)],
+            # close, but observed 344 d before X's first alert; the later alert is 20" away
+            2: [(near[0], near[1], 61000.0), (far[0], far[1], 61350.0)],
+        }
+    )
+    setb, _ = associate.associate_via_pool(
+        database[database.diaObjectId == 1],
+        _FakePool(database, photometry),
+        config=with_method(cfg, "alert"),
+    )
+    assert setb["is_matched"].any()
+
+
+def test_a_companion_seen_only_after_t2_is_not_a_companion(cfg: PipelineConfig) -> None:
+    ra, dec = 150.0, 2.0
+    near = offset(ra, dec, 3.0)
+    database = objects({1: (ra, dec, 61344.0, 61356.0), 2: (near[0], near[1], 61400.0, 61410.0)})
+    database = database.assign(window_start_mjd=61340.0, window_end_mjd=61360.0)
+    setb, stats = associate.associate_via_pool(
+        database[database.diaObjectId == 1], _FakePool(database), config=with_method(cfg, "object")
+    )
+    assert stats["companions_after_t2_only"] == 1
+    assert not setb["is_matched"].any()

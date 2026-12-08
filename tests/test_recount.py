@@ -104,4 +104,4 @@ def test_the_lasair_question_changes_only_in_the_count(cfg: PipelineConfig) -> N
 
 
 def test_the_recount_is_off_unless_asked_for(cfg: PipelineConfig) -> None:
-    assert cfg.sherlock_filter.detection_count_from == "lasair"
+    assert cfg.sherlock_filter.detection_count_from == "pittgoogle"

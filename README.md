@@ -24,16 +24,29 @@ position.
 
 | part | result | how |
 |---|---|---|
-| **A** | **Set A**: objects first detected in a recent window that pass a contaminant filter | Lasair, with its Sherlock classification |
+| **A** | **Set A**: objects first detected in a recent window that pass a contaminant filter | Lasair's objects and Sherlock classification; the alerts counted by Pitt-Google (Babamul when Pitt-Google cannot answer) |
 | **B** | **Set B**: Set A plus every object associated with a Set A object in space and time | a second broker supplies the companions, including objects that are not in Set A |
 | **C** | light curves, full alert records and stamps of every Set B object | one or two brokers, chosen per product |
 
 ### Part A: the filter
 
-Set in `sherlock_filter` of `config/pipeline.yaml`. As shipped: Galactic
-latitude |b| > 5°, at least 2 detections, first detection within the last
-100 days, no TNS name, Sherlock class not one of VS, CV, BS, AGN, VARIABLE,
-and host separation either unknown or between 0.5″ and 10″.
+For a window [T1, T2] (as shipped, the last 100 days):
+
+1. **A00**: every object with an alert observed in [T1, T2] (Pitt-Google).
+2. **A0**: the objects first detected in [T1, T2] (Lasair), that are in A00.
+   `lookback_days` also admits objects first detected up to that many days
+   before T1, if they have an alert in [T1, T2].
+3. **Set A**: A0 after the filter, set in `sherlock_filter` of
+   `config/pipeline.yaml`. As shipped: Galactic latitude |b| > 5°, at least 2
+   alerts observed up to T2, no TNS name, Sherlock class not one of VS, CV, BS,
+   AGN, VARIABLE, and host separation either unknown or between 0.5″ and 10″.
+
+The alerts are counted by Pitt-Google over its whole archive, from the first
+alert up to T2; nothing observed after T2 is counted. Objects that Sherlock
+has not classified, including those without a Sherlock row at all, are kept:
+Sherlock only removes classified contaminants. When Pitt-Google cannot
+answer, Babamul's light curves give the count, and whether an object first
+detected before T1 has an alert in the window. Lasair is needed in every case.
 
 ### Part B: the association
 
@@ -71,9 +84,9 @@ The rest of this file is about the archive pipeline.
 | broker | account | Part A | Part B | light curves | stamps | other |
 |---|---|---|---|---|---|---|
 | **Lasair** | token | yes | – | – | yes (default) | stream trigger |
-| **Pitt-Google** | Google Cloud project | – | yes (default) | yes (default) | closed, see below | alert counts |
+| **Pitt-Google** | Google Cloud project | alert counts (default) | yes (default) | yes (default) | closed, see below | alert counts |
 | **ALeRCE** | none | detection counts | yes | yes | yes, small sets | forced photometry |
-| **Babamul** | token | – | yes | yes | yes | – |
+| **Babamul** | token | alert counts when Pitt-Google cannot answer | yes | yes | yes | – |
 | **Fink** | none (registration for the stream and the crossmatch) | – | yes, two routes | yes | yes, small sets | stream trigger, alert counts |
 | **ANTARES** | none | – | – | – | – | annotation of Set B |
 
@@ -100,8 +113,10 @@ Things worth knowing before choosing:
   image for an alert, that alert and the next alert of the same object are
   fetched from ALeRCE instead (`partc.lasair_fallback`).
 - **Lasair's detection count** is Rubin's own counter, which can run low for
-  objects seen in back-to-back visits. `build-seta --count-from alerce` uses
-  ALeRCE's count of the alerts for objects below the cut.
+  objects seen in back-to-back visits, so Part A does not use it.
+  `build-seta --count-from lasair` applies the filter with that counter
+  instead, and `--count-from alerce` with ALeRCE's count for objects below
+  the cut; both leave out the objects without a Sherlock row.
 - Postage stamps are not all the same size (most are 30×30 pixels; brighter
   sources get larger ones). The three images of one alert always match.
 
@@ -155,7 +170,7 @@ Or one part at a time:
 # Part A
 lenssn build-seta                      # window from the settings
 lenssn build-seta --days 30            # another window
-lenssn build-seta --count-from alerce  # ALeRCE's detection counts
+lenssn build-seta --count-from lasair  # Lasair's detection counts instead
 
 # Part B
 lenssn build-setb                                   # default route and method
@@ -177,8 +192,8 @@ lenssn fetch-data --product forced                     # forced photometry (ALeR
 
 `--backend` is one of `pittgoogle`, `alerce`, `babamul`, `fink`,
 `fink_xmatch`; `--route` for light curves is one of `pittgoogle`, `fink`,
-`alerce`, `babamul`, and for stamps one of `lasair`, `babamul`, `alerce`,
-`fink`, `pittgoogle`. `--night` is a label for the output folder (a date),
+`alerce`, `babamul`, and for stamps one of `lasair`, `ampel`, `babamul`,
+`alerce`, `fink`, `pittgoogle`. `--night` is a label for the output folder (a date),
 not a time filter. Re-running a finished step does nothing unless `--force`
 is given.
 
@@ -213,7 +228,8 @@ Under `data/` (ignored by git):
 
 | path | content |
 |---|---|
-| `src/lenssn/sources/` | Part A: Set A from Lasair |
+| `src/lenssn/parta.py` | Part A: A00, A0, the alert count and the filter |
+| `src/lenssn/sources/` | Part A: access to Lasair |
 | `src/lenssn/partb/` | Part B: one file per route; the routes share only the criteria |
 | `src/lenssn/associate.py` | the association criteria and the assembly of Set B |
 | `src/lenssn/pools/` | access to each broker |

@@ -44,7 +44,7 @@ def _build(raw: dict[str, Any]) -> PipelineConfig:
 def test_shipped_config_loads() -> None:
     cfg = load_config()
     assert cfg.pair_search.radius_arcsec == 10.0
-    assert cfg.pair_search.radius_arcsec_min == 0.5
+    assert cfg.pair_search.radius_arcsec_min == 0.0
     assert cfg.pair_search.time_gap_days_max == 100.0
     assert cfg.sherlock_filter.first_detection_within_days == 100
 

@@ -51,6 +51,18 @@ def as_detections(objects: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+@pytest.fixture(autouse=True)
+def _set_a_alerts_from_the_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pitt-Google's first query (the Set A objects' own alerts), from the test frame."""
+    from lenssn.partb.pittgoogle import PittGooglePartB
+
+    def own_alerts(self: Any, frame: pd.DataFrame, **_: Any) -> tuple[pd.DataFrame, dict]:
+        rows = as_detections(frame)[["diaObjectId", "diaSourceId", "midpointMjdTai"]]
+        return rows, {"query_seconds": 0.0}
+
+    monkeypatch.setattr(PittGooglePartB, "fetch_set_a_alerts", own_alerts)
+
+
 def set_a(n: int = 3) -> pd.DataFrame:
     return pd.DataFrame(
         {
@@ -504,12 +516,14 @@ def test_all_strategies_read_all_covering_tables_in_one_query(cfg: PipelineConfi
 
 
 def test_pairs_sql_applies_both_tests_with_the_shared_definitions(cfg: PipelineConfig) -> None:
-    """The time test in SQL is the interval gap, not a difference of end dates."""
+    """The time test in SQL: Set A object's first alert minus companion's last."""
     from lenssn.partb.pittgoogle import PAIRS_ALERT_SQL, PAIRS_OBJECT_SQL
 
-    gap = "GREATEST(0, GREATEST("
-    for sql in (PAIRS_OBJECT_SQL, PAIRS_ALERT_SQL):
-        assert gap in sql and "LEAST(" in sql and "@t_days" in sql
+    for sql, gap in (
+        (PAIRS_OBJECT_SQL, "GREATEST(0, a.first_mjd - b.last_det) <= @t_days"),
+        (PAIRS_ALERT_SQL, "GREATEST(0, i.a_first - i.b_last) <= @t_days"),
+    ):
+        assert gap in sql
         assert "@radius_min_m" in sql, "the inner floor must be applied"
     # Method 1: the latest alert's object position, not an arbitrary one
     assert "ORDER BY midpointMjdTai DESC" in PAIRS_OBJECT_SQL and "rn = 1" in PAIRS_OBJECT_SQL

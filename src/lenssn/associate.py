@@ -9,10 +9,14 @@ Spatial, by ``method``:
 ``alert``
     Any detection of one lies within the radius of any detection of the other.
 
-Temporal: with observing spans ``[T11, T12]`` and ``[T21, T22]``::
+Temporal: only alerts observed up to T2, the end of Set A's window, are
+used. With X a Set A object and Y the other object of the pair::
 
-    gap = MAX(0, MAX(T11, T21) - MIN(T12, T22))
+    gap = MAX(0, first_X - last_Y)
     associated if gap <= time_window_days
+
+i.e. Y has an alert between X's earliest alert minus ``time_window_days``
+and T2. When both are Set A objects, either may play X.
 
 Associations are grouped transitively: A-B and B-C form one group {A, B, C}.
 
@@ -90,13 +94,81 @@ SETB_COLUMNS = [
 # Temporal test
 
 
-def interval_gap_days(first_a: Any, last_a: Any, first_b: Any, last_b: Any) -> Any:
-    """``MAX(0, MAX(first_a, first_b) - MIN(last_a, last_b))``.
+def companion_gap_days(first_x: Any, last_y: Any) -> Any:
+    """``MAX(0, first_x - last_y)``: how long before Set A object X's earliest
+    alert the other object Y was last seen. Accepts arrays."""
+    return np.maximum(0.0, np.asarray(first_x, dtype=float) - np.asarray(last_y, dtype=float))
 
-    The gap between two observing spans: zero when they overlap, otherwise the
-    time between them. Accepts arrays.
+
+# Which alerts are used: those observed up to T2, the same in every route
+
+#: Columns of a Set A table holding Part A's window ``[T1, T2]`` in MJD.
+WINDOW_START, WINDOW_END = "window_start_mjd", "window_end_mjd"
+
+#: Upper bound passed where "no upper bound" is meant (MJD 1e6 is year ~4600).
+OPEN_END_MJD = 1.0e6
+
+
+def set_a_window(set_a: pd.DataFrame) -> tuple[float, float]:
+    """Part A's window ``[T1, T2]`` as recorded in Set A.
+
+    A Set A file written before the window was recorded has no such columns;
+    T1 is then taken as its earliest first detection, which lies inside the
+    window by construction, and T2 is left open.
     """
-    return np.maximum(0.0, np.maximum(first_a, first_b) - np.minimum(last_a, last_b))
+    if WINDOW_START in set_a.columns and set_a[WINDOW_START].notna().any():
+        t1 = float(set_a[WINDOW_START].min())
+        t2 = (
+            float(set_a[WINDOW_END].max())
+            if WINDOW_END in set_a.columns and set_a[WINDOW_END].notna().any()
+            else OPEN_END_MJD
+        )
+        return t1, t2
+    if "firstDiaSourceMjdTai" in set_a.columns and set_a["firstDiaSourceMjdTai"].notna().any():
+        t1 = float(set_a["firstDiaSourceMjdTai"].min())
+        logger.warning(
+            "Set A records no window; T1 is taken as its earliest first detection "
+            "(MJD %.4f), T2 is left open",
+            t1,
+        )
+        return t1, OPEN_END_MJD
+    raise ValueError(
+        f"Set A records no window ({WINDOW_START}, {WINDOW_END}) and no first "
+        "detection, so the upper time limit cannot be set"
+    )
+
+
+def window_stats(set_a: pd.DataFrame) -> dict[str, Any]:
+    """Set A's window, for a run's statistics."""
+    t1, t2 = set_a_window(set_a)
+    return {"window_t1_mjd": t1, "window_t2_mjd": None if t2 >= OPEN_END_MJD else t2}
+
+
+def alerts_up_to(alerts: pd.DataFrame, t2: float) -> pd.DataFrame:
+    """The alerts observed at or before ``t2``."""
+    if alerts.empty or "midpointMjdTai" not in alerts.columns:
+        return alerts
+    times = pd.to_numeric(alerts["midpointMjdTai"], errors="coerce")
+    return alerts[(times <= t2).to_numpy()].reset_index(drop=True)
+
+
+def spans_from_alerts(objects: pd.DataFrame, alerts: pd.DataFrame) -> pd.DataFrame:
+    """Set each object's first and last detection and count from ``alerts``.
+
+    An object with no alert gets no span (NaN) and a count of 0; no span is
+    taken from anywhere else.
+    """
+    intervals = _intervals_from_history(alerts)
+    out = objects.copy()
+    ids = out["diaObjectId"].astype("int64")
+    if not intervals.empty:
+        intervals.index = intervals.index.astype("int64")
+    for column in ("firstDiaSourceMjdTai", "lastDiaSourceMjdTai"):
+        out[column] = ids.map(intervals[column]).astype(float) if not intervals.empty else np.nan
+    out["nDiaSources"] = (
+        ids.map(intervals["nDiaSources"]).fillna(0).astype("int64") if not intervals.empty else 0
+    )
+    return out
 
 
 # Spatial test: both methods use one cross-match
@@ -217,9 +289,19 @@ def spatial_links(
 
 
 def apply_temporal(
-    pairs: pd.DataFrame, objects: pd.DataFrame, *, time_window_days: float
+    pairs: pd.DataFrame,
+    objects: pd.DataFrame,
+    *,
+    time_window_days: float,
+    anchors: set[int] | None = None,
 ) -> pd.DataFrame:
-    """Keep the pairs whose observing spans are at most ``time_window_days`` apart."""
+    """Keep the pairs whose companion was seen at most ``time_window_days``
+    before the Set A object's earliest alert, or later.
+
+    ``time_gap_days = MAX(0, first_X - last_Y)`` with X the Set A object;
+    when both are in ``anchors`` (or ``anchors`` is None) the smaller of the
+    two ways round is used.
+    """
     if pairs.empty:
         return pairs.assign(time_gap_days=pd.Series(dtype="float64"))
 
@@ -227,12 +309,16 @@ def apply_temporal(
     first, last = ranges["firstDiaSourceMjdTai"], ranges["lastDiaSourceMjdTai"]
 
     out = pairs.copy()
-    out["time_gap_days"] = interval_gap_days(
-        out["object_id_1"].map(first).to_numpy(dtype=float),
-        out["object_id_1"].map(last).to_numpy(dtype=float),
-        out["object_id_2"].map(first).to_numpy(dtype=float),
-        out["object_id_2"].map(last).to_numpy(dtype=float),
-    )
+    id_1, id_2 = out["object_id_1"], out["object_id_2"]
+    one_is_x = id_1.isin(anchors).to_numpy() if anchors is not None else np.ones(len(out), bool)
+    two_is_x = id_2.isin(anchors).to_numpy() if anchors is not None else np.ones(len(out), bool)
+    gap_1 = companion_gap_days(id_1.map(first).to_numpy(dtype=float), id_2.map(last))
+    gap_2 = companion_gap_days(id_2.map(first).to_numpy(dtype=float), id_1.map(last))
+    gap_1 = np.where(one_is_x, gap_1, np.inf)
+    gap_2 = np.where(two_is_x, gap_2, np.inf)
+    # An unknown span (NaN) one way round is ignored if the other way is known.
+    gap = np.fmin(gap_1, gap_2)
+    out["time_gap_days"] = np.where(np.isinf(gap), np.nan, gap)
     # A pair with an unknown span cannot be tested and is dropped.
     before = len(out)
     out = out[out["time_gap_days"].notna()]
@@ -292,7 +378,7 @@ def associate(
         radius_arcsec_min=pair.radius_arcsec_min,
         anchors=anchors,
     )
-    links = apply_temporal(close, objects, time_window_days=pair.time_gap_days_max)
+    links = apply_temporal(close, objects, time_window_days=pair.time_gap_days_max, anchors=anchors)
     logger.info(
         "method=%s: %d spatially close pairs -> %d also within %.0f d",
         method,
@@ -447,18 +533,16 @@ def _cone_centres(candidates: pd.DataFrame) -> list[tuple[int, float, float]]:
     ]
 
 
-def _stop_mjds(candidates: pd.DataFrame, *, time_gap_days_max: float) -> dict[int, float]:
-    """Per candidate, the latest first detection a companion may have.
+def _stop_mjds(candidates: pd.DataFrame, *, t2: float) -> dict[int, float] | None:
+    """Per candidate, the latest first detection a companion may have: T2.
 
-    The bound is the candidate's last detection plus the time gap. It is a
-    necessary condition of the temporal test and the only part a cone search
-    can apply, since Fink's date filter acts on an object's first detection.
+    A companion needs an alert at or before T2. This is the only part of the
+    time test a cone search can apply, since Fink's date filter acts on an
+    object's first detection. ``None`` when T2 is open.
     """
-    return {
-        int(row.diaObjectId): float(row.lastDiaSourceMjdTai) + time_gap_days_max
-        for row in candidates.itertuples(index=False)
-        if pd.notna(row.lastDiaSourceMjdTai)
-    }
+    if t2 >= OPEN_END_MJD:
+        return None
+    return {int(i): float(t2) for i in candidates["diaObjectId"]}
 
 
 def search_around_candidates(
@@ -470,8 +554,9 @@ def search_around_candidates(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame | None, dict[str, Any]]:
     """Retrieve companions around each Set A object and link them spatially.
 
-    One cone search per Set A object, with no lower time bound, so that
-    companions from earlier seasons are found.
+    One cone search per Set A object. Only alerts observed up to T2, the end
+    of Set A's window, are used, for Set A and companions alike, and every
+    observing span is computed from them.
 
     ``object`` (Method 1)
         Cone of exactly ``radius_arcsec``; the separation returned by the
@@ -488,12 +573,14 @@ def search_around_candidates(
     pair = config.pair_search
     stats: dict[str, Any] = {"method": method, "candidates": len(candidates)}
 
-    # 1. Observing spans of Set A, from its detections. Needed first: they set
-    #    the time bound of the cone searches.
+    # 1. Set A's own alerts up to T2: they set Set A's spans.
     candidate_ids = [int(i) for i in candidates["diaObjectId"]]
-    history_a = _fetch_histories(pool_source, candidate_ids, config=config)
-    candidates = _apply_intervals(candidates, _intervals_from_history(history_a))
+    _, t2 = set_a_window(candidates)
+    stats.update(window_stats(candidates))
+    history_a = alerts_up_to(_fetch_histories(pool_source, candidate_ids, config=config), t2)
+    candidates = spans_from_alerts(candidates, history_a)
     stats["candidate_detections"] = len(history_a)
+    stats["set_a_without_alerts"] = int(candidates["firstDiaSourceMjdTai"].isna().sum())
 
     # 2. One cone per candidate.
     radius = pair.radius_arcsec
@@ -505,7 +592,7 @@ def search_around_candidates(
         _cone_centres(candidates),
         radius,
         with_separation=(method == "object"),
-        stop_mjds=_stop_mjds(candidates, time_gap_days_max=pair.time_gap_days_max),
+        stop_mjds=_stop_mjds(candidates, t2=t2),
         max_workers=config.associate.max_workers,
         progress=progress,
     )
@@ -523,10 +610,21 @@ def search_around_candidates(
     stats["objects_retrieved"] = len(objects)
     stats["companions_beyond_set_a"] = len(companion_ids)
 
-    # 4. Detections of the companions: their observing spans and, for Method 2,
-    #    the alert positions.
-    history_b = _fetch_histories(pool_source, companion_ids, config=config)
-    objects = _apply_intervals(objects, _intervals_from_history(history_b))
+    # 4. Detections of the companions up to T2: their observing spans and, for
+    #    Method 2, the alert positions. An object with no alert up to T2 is
+    #    not a companion.
+    history_b = alerts_up_to(_fetch_histories(pool_source, companion_ids, config=config), t2)
+    in_window = set(anchor_ids)
+    if not history_b.empty:
+        in_window |= {int(i) for i in history_b["diaObjectId"]}
+    stats["companions_after_t2_only"] = sum(1 for i in companion_ids if i not in in_window)
+    objects = objects[objects["diaObjectId"].astype("int64").isin(in_window)]
+    objects = spans_from_alerts(
+        objects,
+        pd.concat([h for h in (history_a, history_b) if not h.empty], ignore_index=True)
+        if not (history_a.empty and history_b.empty)
+        else history_a,
+    )
     stats["companion_detections"] = len(history_b)
 
     photometry: pd.DataFrame | None = None
@@ -551,6 +649,8 @@ def search_around_candidates(
                 frame["diaObjectId"], frame["separation_arcsec"], strict=False
             ):
                 if int(object_id) == int(anchor) or pd.isna(separation):
+                    continue
+                if int(object_id) not in in_window:
                     continue
                 if not (pair.radius_arcsec_min <= float(separation) <= pair.radius_arcsec):
                     continue
@@ -592,7 +692,12 @@ def associate_via_pool_full(
         candidates, pool_source, config=config, progress=progress
     )
 
-    links = apply_temporal(links, objects, time_window_days=config.pair_search.time_gap_days_max)
+    links = apply_temporal(
+        links,
+        objects,
+        time_window_days=config.pair_search.time_gap_days_max,
+        anchors={int(i) for i in candidates["diaObjectId"]},
+    )
     stats["temporal_links"] = len(links)
     logger.info(
         "method=%s: %d spatial links -> %d also within %.0f d",
@@ -705,9 +810,9 @@ def assemble_setb(
 
     Every Set A object appears exactly once (X if it has a tie, Y if not);
     every companion appears exactly once, with its ties in ``companion_ids``;
-    a pool object that matched nothing is absent. ``objects`` supplies
-    positions and observing spans for the companions; Set A rows come from
-    ``set_a``.
+    a pool object that matched nothing is absent. Positions of Set A rows come
+    from ``set_a``; every observing span and detection count, Set A included,
+    comes from ``objects``, i.e. from the alerts the route used.
     """
     from lenssn import setb as setb_module
 
@@ -716,9 +821,22 @@ def assemble_setb(
 
     keep = ["diaObjectId", "ra", "dec", "firstDiaSourceMjdTai", "lastDiaSourceMjdTai"]
     a_rows = set_a.drop_duplicates(subset="diaObjectId").copy()
-    if "nDiaSources" not in a_rows.columns:
-        a_rows["nDiaSources"] = 0
     pool = objects.drop_duplicates(subset="diaObjectId") if not objects.empty else objects
+    spans = (
+        pool.assign(diaObjectId=pool["diaObjectId"].astype("int64")).set_index("diaObjectId")
+        if not pool.empty
+        else None
+    )
+    a_ids = a_rows["diaObjectId"].astype("int64")
+    for column in ("firstDiaSourceMjdTai", "lastDiaSourceMjdTai"):
+        a_rows[column] = (
+            a_ids.map(spans[column]).astype(float).to_numpy() if spans is not None else np.nan
+        )
+    a_rows["nDiaSources"] = (
+        a_ids.map(spans["nDiaSources"]).fillna(0).astype("int64").to_numpy()
+        if spans is not None and "nDiaSources" in spans.columns
+        else 0
+    )
     if not pool.empty:
         pool = pool[~pool["diaObjectId"].isin(a_rows["diaObjectId"])]
         if "nDiaSources" not in pool.columns:

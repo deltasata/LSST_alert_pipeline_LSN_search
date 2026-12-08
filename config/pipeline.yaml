@@ -106,6 +106,8 @@ bigquery:
     max_gb_scanned: 5.0
     # Monthly ceiling across all queries.
     monthly_budget_gb: 800.0
+    # Daily ceiling across all queries (UTC day), tests included.
+    daily_budget_gb: 100.0
     ledger_path: data/bq_usage.jsonl
     # $ per TiB scanned; used for the ledger's cost column only.
     usd_per_tib: 6.25
@@ -160,20 +162,37 @@ sherlock_filter:
   host_sep_arcsec_min: 0.5
   host_sep_arcsec_max: 10.0
   # Whose detection count the n_dia_sources_min cut uses.
-  #   lasair  Lasair's column, which is Rubin's own counter; it runs low for
-  #           objects seen in back-to-back visits.
-  #   alerce  same filter, but an object below the cut at Lasair is kept if
-  #           ALeRCE, which counts the alerts themselves, has enough.
-  detection_count_from: lasair
+  #   pittgoogle  each object's alerts observed up to the end of the window,
+  #               counted over the whole Pitt-Google archive (Babamul when
+  #               Pitt-Google cannot answer). Only objects with an alert inside
+  #               the window; objects without a Sherlock row are kept, with no
+  #               class (Sherlock only removes classified contaminants).
+  #   lasair      Lasair's column, which is Rubin's own counter; it runs low for
+  #               objects seen in back-to-back visits.
+  #   alerce      same filter, but an object below the cut at Lasair is kept if
+  #               ALeRCE, which counts the alerts themselves, has enough.
+  #   With lasair and alerce, objects without a Sherlock row are left out.
+  detection_count_from: pittgoogle
   # Lasair calls the recount may use.
   recount_call_limit: 60
+  # pittgoogle only: objects first detected up to this many days before the
+  # window are kept too, if they have an alert inside the window.
+  lookback_days: 0
+  # pittgoogle only: Lasair calls one Set A may use, out of 100 per hour.
+  lasair_call_limit: 60
 
 # ---------------------------------------------------------------------
 # Part B: the criteria.
 # ---------------------------------------------------------------------
 pair_search:
   radius_arcsec: 10.0
-  radius_arcsec_min: 0.5 # excludes self-matches
+  # Pairs closer than this are dropped. 0 keeps every pair of two different
+  # objects, however close; an object is never paired with itself.
+  radius_arcsec_min: 0.0
+  # Time test, the same in every route; dates come from the alerts only.
+  # Only alerts observed up to T2, the end of Set A's window, are used.
+  # Object Y is a companion of Set A object X (within the radius) if Y has
+  # an alert between X's earliest alert minus time_gap_days_max and T2.
   time_gap_days_max: 100.0
 
   # HEALPix order 9 (nside 512, about 6.9 arcmin pixels): an object's own
@@ -243,7 +262,7 @@ partc:
   lightcurve_route: pittgoogle # pittgoogle | fink | alerce | babamul
   # Stamp route. `fink` sends one request per alert: small sets only.
   # `pittgoogle` reads a requester-pays bucket (see `cutouts`).
-  full_route: lasair # lasair | babamul | alerce | fink | pittgoogle
+  full_route: lasair # lasair | ampel | babamul | alerce | fink | pittgoogle
   # Alerts for which Lasair has no image, and the next alert of the same
   # object, are fetched from ALeRCE instead (alerce | none).
   lasair_fallback: alerce
@@ -266,6 +285,11 @@ partc:
   lasair_max_workers: 16 # connections held open at once
   lasair_timeout_s: 60
   lasair_retry_pause_s: 2 # first pause before a retry; each later one 3x longer
+  # AMPEL stamp route (no token; one request per alert).
+  ampel_stamp_url: https://lsst-archive.ampel.zeuthen.desy.de/api/lsst/archive/v1
+  ampel_max_workers: 4 # requests at once
+  ampel_timeout_s: 120
+  ampel_retry_pause_s: 2 # first pause before a retry; each later one 3x longer
 
 cutouts:
   # Pitt-Google's bucket of alert files (one Avro file per alert, stamps
