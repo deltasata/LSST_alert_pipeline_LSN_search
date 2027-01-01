@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from lenssn.logging_utils import get_logger
+from lenssn.stamp_sky import sky_numbers
 
 if TYPE_CHECKING:  # pragma: no cover
     from lenssn.config import PipelineConfig
@@ -68,12 +69,18 @@ def plane_url(base_url: str, dia_source_id: int, plane: str) -> str:
 
 def decode_fits(body: bytes) -> np.ndarray:
     """The image inside one FITS answer, as 32-bit floats."""
+    return decode_fits_sky(body)[0]
+
+
+def decode_fits_sky(body: bytes) -> tuple[np.ndarray, np.ndarray | None]:
+    """The image inside one FITS answer, and how it lies on the sky
+    (:mod:`lenssn.stamp_sky`), where the header says so."""
     from astropy.io import fits
 
     with fits.open(io.BytesIO(body)) as hdus:
         for hdu in hdus:
             if hdu.data is not None:
-                return np.asarray(hdu.data, dtype="float32")
+                return np.asarray(hdu.data, dtype="float32"), sky_numbers(hdu.header)
     raise ValueError("FITS file holds no image")
 
 
@@ -150,6 +157,12 @@ class LasairStampClient:
 
     def fetch_plane(self, dia_source_id: int, plane: str) -> np.ndarray:
         """One image. Retries broker faults with growing pauses (x3 each time)."""
+        return self.fetch_plane_sky(dia_source_id, plane)[0]
+
+    def fetch_plane_sky(
+        self, dia_source_id: int, plane: str
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """One image and how it lies on the sky."""
         path = f"{self._path}/{int(dia_source_id)}_cutout{PLANES[plane]}/"
         last = "no attempt made"
         status: int | None = None
@@ -175,7 +188,7 @@ class LasairStampClient:
                     missing=True,
                 )
             try:
-                return decode_fits(body)
+                return decode_fits_sky(body)
             except Exception as exc:
                 raise LasairStampError(
                     f"unreadable FITS for {path}: {exc}", status=status, missing=True
@@ -183,8 +196,12 @@ class LasairStampClient:
         raise LasairStampError(f"{last} for {path}, after {self.retries} retries", status=status)
 
     def fetch_triplet(self, dia_source_id: int) -> dict[str, Any]:
-        """Science, template and difference image of one alert."""
-        return {plane: self.fetch_plane(dia_source_id, plane) for plane in PLANES}
+        """Science, template and difference image of one alert, and how they lie
+        on the sky (``sky``; the three images of an alert have the same pixels)."""
+        got = {plane: self.fetch_plane_sky(dia_source_id, plane) for plane in PLANES}
+        planes: dict[str, Any] = {plane: image for plane, (image, _) in got.items()}
+        sky = got["science"][1]
+        return planes if sky is None else {**planes, "sky": sky}
 
 
 __all__ = [
@@ -193,5 +210,6 @@ __all__ = [
     "LasairStampClient",
     "LasairStampError",
     "decode_fits",
+    "decode_fits_sky",
     "plane_url",
 ]

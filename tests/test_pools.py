@@ -432,10 +432,11 @@ def test_source_histories_on_empty_input_makes_no_call(
     assert pool.fetch_source_histories([]).empty
 
 
-def test_a_failed_chunk_does_not_lose_the_others(
+def test_a_failed_chunk_is_asked_again(
     cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed chunk is skipped; the other chunks are kept."""
+    """A server fault is tried again, so no object is left without its alerts."""
+    monkeypatch.setattr("lenssn.pools.fink.RETRY_BACKOFF_S", 0.0)
     pool = FinkPool(cfg)
     calls = {"n": 0}
 
@@ -448,8 +449,59 @@ def test_a_failed_chunk_does_not_lose_the_others(
 
     monkeypatch.setattr(pool, "_post", flaky)
     history = pool.fetch_source_histories([1, 2, 3, 4], chunk_size=2)
-    assert calls["n"] == 2
-    assert set(history["diaObjectId"]) == {3, 4}  # first chunk lost, second kept
+    assert calls["n"] == 3
+    assert set(history["diaObjectId"]) == {1, 2, 3, 4}
+
+
+@pytest.mark.parametrize("status", [502, 400])
+def test_a_chunk_that_keeps_failing_is_an_error(
+    cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """A list without a chunk would look like objects without alerts."""
+    monkeypatch.setattr("lenssn.pools.fink.RETRY_BACKOFF_S", 0.0)
+    pool = FinkPool(cfg)
+
+    def broken(path: str, payload: dict[str, Any]) -> Any:
+        raise PoolUnavailableError(f"HTTP {status}", status=status)
+
+    monkeypatch.setattr(pool, "_post", broken)
+    with pytest.raises(PoolUnavailableError):
+        pool.fetch_source_histories([1, 2, 3], chunk_size=2)
+
+
+def test_the_cone_search_sends_no_date(
+    cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fink's date filter acts on the latest alert: with T2 as the upper date every
+    object seen again after T2 would be lost."""
+    pool = FinkPool(cfg)
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(pool, "_post", lambda p, d: sent.append(d) or [])
+    pool.fetch_cones([(1, 10.0, -5.0)], 10.0, stop_mjds={1: 61000.0})
+    assert len(sent) == 1
+    assert not {"stopdate", "startdate"} & set(sent[0])
+
+
+def test_failed_cones_are_asked_once_more_at_the_end(
+    cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lenssn.pools.base import empty_pool
+
+    pool = FinkPool(cfg)
+    asked: list[float] = []
+
+    def cone(ra: float, dec: float, radius: float, **_: Any) -> Any:
+        asked.append(ra)
+        if ra == 3.0 or (ra == 2.0 and asked.count(2.0) == 1):
+            raise PoolUnavailableError("HTTP 502", status=502)
+        return empty_pool()
+
+    monkeypatch.setattr(pool, "fetch_cone", cone)
+    centres = [(1, 1.0, 0.0), (2, 2.0, 0.0), (3, 3.0, 0.0)]
+    frames, stats = pool.fetch_cones(centres, 10.0)
+    assert set(frames) == {1, 2}
+    assert (stats["cones"], stats["failed"]) == (3, 1)
+    assert sorted(asked) == [1.0, 2.0, 2.0, 3.0, 3.0]
 
 
 def test_rebuild_intervals_recovers_the_true_activity_span(

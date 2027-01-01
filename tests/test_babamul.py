@@ -249,6 +249,41 @@ def test_stamps_come_a_hundred_at_a_time_with_their_extra_layers(
     assert second["skipped"] == 249 and again.calls == [("stamps", 1)], "only the missing one"
 
 
+def test_an_answer_above_the_size_limit_is_asked_in_halves(cfg: PipelineConfig) -> None:
+    """Babamul refuses an answer above 256 MB (HTTP 400); nothing may be lost."""
+
+    class Small(FakeHttp):
+        def request(self, method: str, url: str, **kwargs: Any) -> Reply:
+            if "cone-search" in url and len(kwargs["json"]["coordinates"]) > 1:
+                self.calls.append(("refused", len(kwargs["json"]["coordinates"])))
+                return Reply(400, {"message": "response would exceed 256 MB"})
+            return super().request(method, url, **kwargs)
+
+    whole = bulk.lightcurves_babamul(SET_A, broker=pool(cfg, FakeHttp()))
+    http = Small()
+    halved = bulk.lightcurves_babamul(SET_A, broker=pool(cfg, http))
+    assert ("refused", 2) in http.calls
+    pd.testing.assert_frame_equal(whole, halved)
+
+
+def test_other_refusals_are_not_asked_again_in_halves(cfg: PipelineConfig) -> None:
+    http = FakeHttp(script=[Reply(400, {"message": "bad radius"})])
+    with pytest.raises(PoolUnavailableError, match="HTTP 400"):
+        bulk.lightcurves_babamul(SET_A, broker=pool(cfg, http))
+    assert http.calls == []
+
+
+def test_the_cause_of_a_lost_connection_is_handed_on(cfg: PipelineConfig) -> None:
+    class Gone(FakeHttp):
+        def request(self, method: str, url: str, **kwargs: Any) -> Reply:
+            raise TimeoutError("no answer")
+
+    cfg.pool.babamul.retries = 0
+    with pytest.raises(PoolUnavailableError) as caught:
+        pool(cfg, Gone())._request("GET", "/profile")
+    assert isinstance(caught.value.__cause__, TimeoutError)
+
+
 def test_a_refused_token_stops_everything_and_says_what_to_do(
     cfg: PipelineConfig, tmp_path: Path
 ) -> None:

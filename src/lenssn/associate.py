@@ -390,6 +390,12 @@ def associate(
     return _build_groups(objects, links, method=method, anchors=anchors), links
 
 
+def _mean_ra(ra: pd.Series) -> float:
+    """Mean right ascension in degrees, also for members on both sides of 0."""
+    first = float(ra.iloc[0])
+    return float((first + ((ra - first + 180.0) % 360.0 - 180.0).mean()) % 360.0)
+
+
 def _build_groups(
     objects: pd.DataFrame,
     links: pd.DataFrame,
@@ -422,11 +428,14 @@ def _build_groups(
             ids = [o for o in ids if o in assoc]
             objects = objects[objects["diaObjectId"].astype("int64").isin(assoc)]
             links = links[links["object_id_1"].isin(assoc) & links["object_id_2"].isin(assoc)]
+            # Numbered among the groups kept, as in the per-object Set B.
+            rank = {a: k for k, a in enumerate(sorted(keep_groups))}
+            assoc = {o: rank[a] for o, a in assoc.items()}
 
     frame = objects.drop_duplicates(subset="diaObjectId").copy()
     frame["assoc_id"] = frame["diaObjectId"].map(assoc)
     stats = frame.groupby("assoc_id").agg(
-        ra=("ra", "mean"),
+        ra=("ra", _mean_ra),
         dec=("dec", "mean"),
         first_mjd=("firstDiaSourceMjdTai", "min"),
         last_mjd=("lastDiaSourceMjdTai", "max"),
@@ -492,6 +501,8 @@ def _intervals_from_history(history: pd.DataFrame) -> pd.DataFrame:
     if history.empty or "midpointMjdTai" not in history.columns:
         return pd.DataFrame(columns=["firstDiaSourceMjdTai", "lastDiaSourceMjdTai", "nDiaSources"])
     epochs = history.dropna(subset=["midpointMjdTai"])
+    if "diaSourceId" in epochs.columns:  # an archive can hold the same alert twice
+        epochs = epochs.drop_duplicates(["diaObjectId", "diaSourceId"])
     if epochs.empty:
         return pd.DataFrame(columns=["firstDiaSourceMjdTai", "lastDiaSourceMjdTai", "nDiaSources"])
     out = epochs.groupby("diaObjectId")["midpointMjdTai"].agg(["min", "max", "count"])
@@ -537,12 +548,36 @@ def _stop_mjds(candidates: pd.DataFrame, *, t2: float) -> dict[int, float] | Non
     """Per candidate, the latest first detection a companion may have: T2.
 
     A companion needs an alert at or before T2. This is the only part of the
-    time test a cone search can apply, since Fink's date filter acts on an
-    object's first detection. ``None`` when T2 is open.
+    time test a position search can apply, and only where the broker's date
+    condition acts on an object's first detection. ``None`` when T2 is open.
     """
     if t2 >= OPEN_END_MJD:
         return None
     return {int(i): float(t2) for i in candidates["diaObjectId"]}
+
+
+def at_positions_of(set_a: pd.DataFrame, objects: pd.DataFrame) -> pd.DataFrame:
+    """Set A at the positions the object table gives its members."""
+    at = objects.drop_duplicates("diaObjectId")
+    at = at.set_index(at["diaObjectId"].astype("int64"))
+    ids = set_a["diaObjectId"].astype("int64")
+    return set_a.assign(
+        ra=ids.map(at["ra"]).astype(float).fillna(set_a["ra"]),
+        dec=ids.map(at["dec"]).astype(float).fillna(set_a["dec"]),
+    )
+
+
+def _at_mean_positions(objects: pd.DataFrame, histories: list[pd.DataFrame]) -> pd.DataFrame:
+    """Each object at the mean position of its alerts, where it has any."""
+    held = [h for h in histories if not h.empty]
+    if not held:
+        return objects
+    alerts = pd.concat(held, ignore_index=True).dropna(subset=["ra", "dec"])
+    alerts = alerts.drop_duplicates(["diaObjectId", "diaSourceId"])
+    means = alerts.groupby(alerts["diaObjectId"].astype("int64")).agg(
+        ra=("ra", _mean_ra), dec=("dec", "mean")
+    )
+    return at_positions_of(objects, means.rename_axis("diaObjectId").reset_index())
 
 
 def search_around_candidates(
@@ -560,7 +595,10 @@ def search_around_candidates(
 
     ``object`` (Method 1)
         Cone of exactly ``radius_arcsec``; the separation returned by the
-        broker is used as it is.
+        broker is used as it is. For a provider with ``mean_positions`` the
+        cone is widened by ``alert_buffer_arcsec`` and the test is made on the
+        mean positions of the objects' alerts up to T2, so that the pairs do
+        not depend on where Set A's positions came from.
 
     ``alert`` (Method 2)
         Cone of ``radius_arcsec + alert_buffer_arcsec``, then the radius test
@@ -583,20 +621,27 @@ def search_around_candidates(
     stats["set_a_without_alerts"] = int(candidates["firstDiaSourceMjdTai"].isna().sum())
 
     # 2. One cone per candidate.
+    can = getattr(pool_source, "capabilities", None)
+    from_means = method == "object" and bool(getattr(can, "mean_positions", False))
     radius = pair.radius_arcsec
-    if method == "alert":
+    if method == "alert" or from_means:
         radius += config.associate.alert_buffer_arcsec
     stats["cone_radius_arcsec"] = radius
 
     frames, cone_stats = pool_source.fetch_cones(
         _cone_centres(candidates),
         radius,
-        with_separation=(method == "object"),
+        with_separation=(method == "object" and not from_means),
         stop_mjds=_stop_mjds(candidates, t2=t2),
         max_workers=config.associate.max_workers,
         progress=progress,
     )
     stats.update(cone_stats)
+    # Each search is centred on a Set A object, which it should return itself.
+    # Far fewer than that: the broker does not hold this field or night.
+    stats["set_a_found_by_search"] = sum(
+        1 for anchor, f in frames.items() if len(f) and int(anchor) in set(f["diaObjectId"])
+    )
 
     # 3. The object table: Set A plus everything the cones returned.
     anchor_ids = set(candidate_ids)
@@ -626,6 +671,8 @@ def search_around_candidates(
         else history_a,
     )
     stats["companion_detections"] = len(history_b)
+    if from_means:
+        objects = _at_mean_positions(objects, [history_a, history_b])
 
     photometry: pd.DataFrame | None = None
     if method == "alert":
@@ -638,7 +685,15 @@ def search_around_candidates(
         stats["alerts"] = len(photometry)
 
     # 5. Spatial links, each touching a Set A object.
-    if method == "object":
+    if from_means:
+        links = spatial_links(
+            objects,
+            method="object",
+            radius_arcsec=pair.radius_arcsec,
+            radius_arcsec_min=pair.radius_arcsec_min,
+            anchors=anchor_ids,
+        )
+    elif method == "object":
         # Each cone's rows are that candidate's companions, with the
         # separation the broker computed.
         rows = []

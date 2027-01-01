@@ -88,12 +88,39 @@ def test_lasair_is_read_in_a_fixed_order_and_never_cut_short(
     class FullPages:
         def query(self, **kw: Any) -> list[dict[str, Any]]:
             asked.append(kw["conditions"])
-            return [{"diaObjectId": kw["offset"] + i} for i in range(page)]
+            start = len(asked) * 10 * page
+            return [{"diaObjectId": start + i} for i in range(page)]
 
     monkeypatch.setattr(lasair_rest.LasairRestSource, "_lasair", lambda self: FullPages())
     with pytest.raises(SourceUnavailableError, match="more than"):
         parta.lasair_query(cfg, "objects.diaObjectId", "objects", "x = 1", 3)
     assert len(asked) == 3 and all(c.endswith("ORDER BY objects.diaObjectId") for c in asked)
+    # each page starts after the last id of the one before
+    assert asked[0] == "(x = 1) ORDER BY objects.diaObjectId"
+    assert f"objects.diaObjectId > {10 * page + page - 1} " in asked[1]
+
+
+def test_a_row_removed_between_pages_does_not_skip_another(
+    cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lenssn.sources import lasair_rest
+
+    monkeypatch.setattr(cfg.lasair.api_limits, "max_rows_per_call", 2)
+    table = [10, 20, 30, 40, 50]
+
+    class Lasair:
+        def query(self, **kw: Any) -> list[dict[str, Any]]:
+            after = (
+                int(kw["conditions"].split("> ")[1].split()[0]) if ">" in kw["conditions"] else -1
+            )
+            got = [{"diaObjectId": i} for i in table if i > after][: kw["limit"]]
+            if after == -1:
+                table.remove(10)  # Lasair drops a row already read
+            return got
+
+    monkeypatch.setattr(lasair_rest.LasairRestSource, "_lasair", lambda self: Lasair())
+    rows, _ = parta.lasair_query(cfg, "objects.diaObjectId", "objects", "x = 1", 10)
+    assert rows["diaObjectId"].tolist() == [10, 20, 30, 40, 50]
 
 
 def _lasair_stand_in(
@@ -174,6 +201,7 @@ def test_babamul_replaces_pitt_google_when_it_is_down(
     cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     t1, t2 = Time(61381.0, format="mjd", scale="tai"), Time(61382.0, format="mjd", scale="tai")
+    monkeypatch.setattr(cfg.sherlock_filter, "lookback_days", 20.0)  # T1 - L = 61361
     objs = _objects().iloc[:3].copy()
     objs["firstDiaSourceMjdTai"] = [61381.5, 61370.0, 61370.0]  # new; older; older
     _lasair_stand_in(monkeypatch, objs, pd.DataFrame())
@@ -251,3 +279,33 @@ def test_the_count_is_sent_in_parts(cfg: PipelineConfig, monkeypatch: pytest.Mon
         BIG + 3: 0,
         BIG + 4: 7,
     }
+
+
+def test_an_object_whose_first_alert_is_before_the_window_is_not_new(
+    cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Lasair says all three were first detected in the window; Pitt-Google holds an
+    # alert of BIG+1 from a year earlier, so BIG+1 is not new and leaves A0.
+    _lasair_stand_in(monkeypatch, _objects().iloc[:3].copy(), pd.DataFrame())
+    monkeypatch.setattr(
+        parta, "a00", lambda *a: pd.DataFrame({"diaObjectId": [BIG, BIG + 1, BIG + 2]})
+    )
+    first = pd.to_datetime(["2026-12-07T13:00:00Z", "2025-11-10T03:00:00Z", None], utc=True)
+
+    def count(c: Any, ids: list[int], t2: Time) -> tuple[pd.DataFrame, dict[str, Any]]:
+        out = pd.DataFrame(
+            {"diaObjectId": ids, "alerts_to_t2": [2, 2, 2], "first_alert_utc": first}
+        )
+        out["first_alert_mjd_tai"] = parta.first_alert_mjd_tai(out)
+        return out, {"broker": "Pitt-Google"}
+
+    monkeypatch.setattr(parta, "count_to_t2", count)
+    start, end = datetime(2026, 12, 7, 12, tzinfo=UTC), datetime(2026, 12, 8, 12, tzinfo=UTC)
+    frame, s = parta.build_seta(cfg, start, end)
+    assert frame["diaObjectId"].tolist() == [BIG, BIG + 2]  # no alert found: kept
+    assert s["first_alert_before_window"] == 1 and s["a0_objects"] == 2
+
+
+def test_first_alert_time_is_tai() -> None:
+    got = parta.first_alert_mjd_tai(pd.DataFrame({"first_alert_utc": ["2026-12-08T00:00:00Z"]}))
+    assert got.iloc[0] == pytest.approx(Time("2026-12-08T00:00:00", scale="utc").tai.mjd, abs=1e-9)

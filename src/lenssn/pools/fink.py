@@ -107,6 +107,7 @@ class FinkPool:
         max_cone_radius_arcsec=18000.0,  # 5 deg, the server's cap
         metered=False,
         has_real_data=True,
+        mean_positions=True,  # a cone returns the position of the latest alert
     )
 
     def __init__(
@@ -207,13 +208,12 @@ class FinkPool:
         Args:
             with_separation: also return ``separation_arcsec``, the angular
                 distance from the cone centre as computed by Fink.
-            stop_mjd: upper bound on the object's first detection, applied by
-                Fink. It is a necessary condition of the temporal criterion,
-                so no valid companion is lost. There is no lower bound:
-                Fink's ``startdate`` also acts on the first detection and
-                would reject objects first seen earlier but still active.
+            stop_mjd: accepted for the shared interface and not sent. Fink's
+                date filter acts on an object's latest alert, so it would
+                leave out every object seen again after that date; the caller
+                cuts the alerts instead.
         """
-        key = (round(ra, 6), round(dec, 6), round(radius_arcsec, 3), with_separation, stop_mjd)
+        key = (round(ra, 6), round(dec, 6), round(radius_arcsec, 3), with_separation)
         if key in self._cache:
             return self._cache[key]
         retries = self.cone_retries
@@ -226,8 +226,6 @@ class FinkPool:
         }
         if limit:
             payload["n"] = str(int(limit))
-        if stop_mjd is not None:
-            payload["stopdate"] = _mjd_to_iso(stop_mjd)
 
         # Server faults (5xx) are retried; a 4xx is not.
         rows: Any = None
@@ -263,9 +261,10 @@ class FinkPool:
     ) -> tuple[dict[Any, pd.DataFrame], dict[str, int]]:
         """Many cones concurrently: ``[(key, ra, dec), ...] -> {key: frame}``.
 
-        Failed cones are counted in the returned statistics and skipped, not
-        raised. ``max_workers`` limits the request rate; the serial spacing
-        is not applied.
+        Cones that failed are asked once more at the end; those that fail
+        again are counted in the returned statistics and skipped, not raised.
+        ``max_workers`` limits the request rate; the serial spacing is not
+        applied.
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -289,21 +288,25 @@ class FinkPool:
         self._concurrent = True
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = [pool.submit(one, item) for item in centres]
-                iterator: Any = as_completed(futures)
-                if progress:
-                    from tqdm import tqdm
+                for again in (False, True):
+                    items = [c for c in centres if c[0] not in results]
+                    # Nothing came back at all: Fink is down, not to be asked again.
+                    if again and (not items or not results):
+                        break
+                    futures = [pool.submit(one, item) for item in items]
+                    iterator: Any = as_completed(futures)
+                    if progress:
+                        from tqdm import tqdm
 
-                    iterator = tqdm(iterator, total=len(futures), desc="cones", unit="cone")
-                for future in iterator:
-                    key, frame = future.result()
-                    stats["cones"] += 1
-                    if frame is None:
-                        stats["failed"] += 1
-                    else:
-                        results[key] = frame
+                        iterator = tqdm(iterator, total=len(futures), desc="cones", unit="cone")
+                    for future in iterator:
+                        key, frame = future.result()
+                        if frame is not None:
+                            results[key] = frame
         finally:
             self._concurrent = False
+        stats["cones"] = len(centres)
+        stats["failed"] = sum(1 for c in centres if c[0] not in results)
         return results, stats
 
     def fetch_cutouts(self, dia_source_id: int, *, retries: int = 3) -> CutoutSet:
@@ -369,8 +372,9 @@ class FinkPool:
         Uses ``/api/v1/sources``, which takes a comma-separated list of
         ``diaObjectId`` and is the Fink endpoint that returns per-alert
         epochs. Requests carry ``chunk_size`` ids each to stay inside the
-        timeout. A failed chunk is logged and skipped; an empty frame is
-        returned when nothing comes back.
+        timeout. A server fault is tried again like a cone search; a chunk that
+        still fails raises :class:`PoolUnavailableError`, since a list without
+        it would look like objects without alerts.
 
         ``columns``: the default is the six in ``HISTORY_REQUESTED_COLUMNS``;
         a comma-separated ``r:`` list adds others such as fluxes; ``"*"`` asks
@@ -385,16 +389,21 @@ class FinkPool:
         frames: list[pd.DataFrame] = []
         for start in range(0, len(ids), chunk_size):
             chunk = ids[start : start + chunk_size]
-            try:
-                request: dict[str, Any] = {"diaObjectId": ",".join(str(i) for i in chunk)}
-                if not everything:
-                    request["columns"] = requested
-                rows = self._post("/api/v1/sources", request)
-            except PoolUnavailableError as exc:
-                logger.warning(
-                    "source-history chunk %d-%d failed: %s", start, start + len(chunk), exc
-                )
-                continue
+            request: dict[str, Any] = {"diaObjectId": ",".join(str(i) for i in chunk)}
+            if not everything:
+                request["columns"] = requested
+            tries = max(1, self.cone_retries)
+            for attempt in range(tries):
+                try:
+                    rows = self._post("/api/v1/sources", request)
+                    break
+                except PoolUnavailableError as exc:
+                    logger.warning(
+                        "source-history chunk %d-%d failed: %s", start, start + len(chunk), exc
+                    )
+                    if not exc.transient or attempt + 1 == tries:
+                        raise
+                    time.sleep(RETRY_BACKOFF_S * RETRY_BACKOFF_FACTOR**attempt)
             if rows:
                 frame = pd.DataFrame(rows)
                 if not everything:
@@ -569,18 +578,6 @@ class FinkPool:
                 out["diaObjectId"].map(separation) if separation is not None else float("nan")
             )
         return out
-
-
-def _mjd_to_iso(mjd: float) -> str:
-    """MJD -> ``YYYY-MM-DD``, the format of Fink's date filters.
-
-    Rounded up to the next whole day, so that an upper bound on a date never
-    excludes an object by a fraction of a day.
-    """
-    import math
-    from datetime import date, timedelta
-
-    return (date(1858, 11, 17) + timedelta(days=math.ceil(mjd))).isoformat()
 
 
 def build(config: PipelineConfig, **kwargs: Any) -> FinkPool:

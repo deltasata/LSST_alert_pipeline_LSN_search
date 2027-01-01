@@ -3,10 +3,10 @@
 Needs a personal token (``BABAMUL_API_TOKEN`` in ``.env``).
 
 Babamul's object position is that of its first alert, up to about 3 arcsec
-from Rubin's object position. Method 2 is exact; Method 1 compares Set A's
-Rubin position with the companion's first-alert position and can differ from
-other routes at the edge of the radius. Alerts are found by position: a small
-circle round each object, keeping the alerts that carry its id.
+from Rubin's object position. Method 1 therefore compares the mean positions of
+the objects' alerts up to T2, and can still differ from other routes at the edge
+of the radius. Alerts are found by position: a small circle round each object,
+keeping the alerts that carry its id.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ class BabamulPartB:
             "coverage": "not established",
             "intervals": "rebuilt from the alerts -- the object search returns no dates",
             "metered": False,
-            "caveat": "an object's position is that of its first alert, not Rubin's",
+            "caveat": "an object's position is the mean of its alerts, not Rubin's own",
         }
 
     def run(
@@ -82,7 +82,10 @@ class BabamulPartB:
             )
 
         set_b = associate.assemble_setb(
-            set_a, objects, links, method=config.associate.spatial_method
+            associate.at_positions_of(set_a, objects),
+            objects,
+            links,
+            method=config.associate.spatial_method,
         )
         stats["backend"] = self.name
         stats["candidates"] = len(set_a)

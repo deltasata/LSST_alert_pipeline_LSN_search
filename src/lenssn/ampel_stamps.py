@@ -20,10 +20,10 @@ import http.client
 import json
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from lenssn.lasair_stamps import decode_fits
+from lenssn.lasair_stamps import decode_fits_sky
 from lenssn.logging_utils import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -162,10 +162,13 @@ class AmpelStampClient:
                 raise AmpelStampError(f"AMPEL HTTP {status} for {path}", status=status)
             try:
                 answer = json.loads(body)
-                return {
-                    plane: decode_fits(base64.b64decode(answer[key]))
+                got = {
+                    plane: decode_fits_sky(base64.b64decode(answer[key]))
                     for plane, key in PLANES.items()
                 }
+                planes: dict[str, Any] = {plane: image for plane, (image, _) in got.items()}
+                sky = got["science"][1]
+                return planes if sky is None else {**planes, "sky": sky}
             except Exception as exc:
                 raise AmpelStampError(
                     f"unreadable answer for {path}: {exc}", status=status, missing=True

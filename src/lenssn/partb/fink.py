@@ -5,7 +5,8 @@ larger than ``pool.fink.max_requests_per_run``.
 
 A cone returns one row per object with a single epoch, so each object's first
 and last detection are rebuilt from ``/api/v1/sources``; the same response
-supplies the detection positions for Method 2.
+supplies the detection positions for Method 2 and their means for Method 1 (the
+position of a cone's row is that of the object's latest alert).
 """
 
 from __future__ import annotations
@@ -96,9 +97,17 @@ class FinkPartB:
             if isinstance(exc, PartBError):
                 raise
             raise PartBUnavailableError(f"Fink search failed: {exc}") from exc
+        if stats.get("failed"):
+            raise PartBUnavailableError(
+                f"{stats['failed']} of {len(set_a)} Fink position searches failed; "
+                f"Set B would be incomplete. Re-run."
+            )
 
         set_b = associate.assemble_setb(
-            set_a, objects, links, method=config.associate.spatial_method
+            associate.at_positions_of(set_a, objects),
+            objects,
+            links,
+            method=config.associate.spatial_method,
         )
         stats["backend"] = self.name
         stats["candidates"] = len(set_a)

@@ -1,5 +1,8 @@
 """Part B via Pitt-Google: one BigQuery query, three retrieval strategies.
 
+A Set A too long for one query is cut into parts on the sky, each part is searched
+against all alerts, and the answers are joined (``question_parts``).
+
 Strategies, chosen by ``partb.pittgoogle.strategy`` or ``run(strategy=...)``;
 all return the same Set B and read about the same amount of data:
 
@@ -19,8 +22,10 @@ query, since separate queries would miss pairs that straddle a table boundary.
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
+import hpgeom
 import numpy as np
 import pandas as pd
 
@@ -106,6 +111,18 @@ BYTES_PER_ALERT_ROW = 65.9
 GIB_PER_MILLION_ALERTS = 1.011 / 16.467611  # = 0.0614
 
 
+#: BigQuery refuses a request longer than 10 MB (measured: 10.45 MB taken, 10.50 MB
+#: refused). Its length is set by the lists sent, in bytes per entry (measured: 107 per
+#: object with positions and dates, 33 per object number, 22 per pixel).
+REQUEST_BYTES_MAX = 9_500_000
+BYTES_PER_OBJECT = 112
+BYTES_PER_OBJECT_ID = 35
+BYTES_PER_PIXEL = 23
+
+#: Parts of one Set A asked at the same time.
+PARTS_AT_ONCE = 4
+
+
 def table_for_window(start_iso: str, end_iso: str, windows: TableWindows) -> list[str]:
     """Return the alert tables whose dates overlap ``[start, end]``.
 
@@ -143,6 +160,39 @@ def search_pixels(set_a: pd.DataFrame, config: PipelineConfig) -> np.ndarray:
     return np.unique(pixels[pixels >= 0])
 
 
+def question_parts(
+    set_a: pd.DataFrame, config: PipelineConfig, *, ids_only: bool = False
+) -> list[pd.DataFrame]:
+    """Cut Set A into the fewest equal parts that each fit into one query.
+
+    A Set A that fits is returned whole. Otherwise it is ordered along the sky first, so
+    that the parts share few pixels. Every part is searched against all alerts, so the
+    joined answers hold the same pairs as one query would.
+    """
+    per_object = BYTES_PER_OBJECT_ID if ids_only else BYTES_PER_OBJECT
+
+    def fits(part: pd.DataFrame) -> bool:
+        length = per_object * len(part) + BYTES_PER_PIXEL * search_pixels(part, config).size
+        return length <= REQUEST_BYTES_MAX
+
+    if len(set_a) < 2 or fits(set_a):
+        return [set_a]
+    pixels = hpgeom.angle_to_pixel(
+        config.pair_search.healpix_nside,
+        set_a["ra"].to_numpy(dtype=float),
+        set_a["dec"].to_numpy(dtype=float),
+        nest=True,
+        lonlat=True,
+        degrees=True,
+    )
+    ordered = set_a.iloc[np.argsort(pixels, kind="stable")]
+    for n in range(2, len(ordered) + 1):
+        parts = [ordered.iloc[rows] for rows in np.array_split(np.arange(len(ordered)), n)]
+        if all(fits(part) for part in parts):
+            break
+    return parts
+
+
 # ---------------------------------------------------------------------------
 # SQL building blocks
 # ---------------------------------------------------------------------------
@@ -172,22 +222,28 @@ WHERE kafkaPublishTimestamp >= TIMESTAMP(@start_ts)
   AND diaSource.midpointMjdTai BETWEEN @lower_mjd AND @upper_mjd
 """
 
-#: The Set A objects' own alerts: they set Set A's observing spans.
+#: The Set A objects' own alerts: they set Set A's observing spans and, from the
+#: latest alert, Set A's object positions (the same quantity as a companion's).
 SETA_ALERTS_SQL = """WITH {alerts}
-SELECT diaObjectId, diaSourceId, midpointMjdTai
+SELECT diaObjectId, diaSourceId, midpointMjdTai, object_ra, object_dec
 FROM alerts
 WHERE diaObjectId IN UNNEST(@ids)
 """
 
-#: Set A, passed as five parallel array parameters: ids, positions, first and
-#: last detection. The ~10 MB request limit allows roughly 100,000 objects.
+#: Set A, passed as one line "id,ra,dec,first,last" per object. Five arrays joined by
+#: their offsets take a time that grows with the square of their length. The 10 MB
+#: request limit allows roughly 75,000 objects per query; ``question_parts`` cuts a
+#: larger Set A.
 SETA_CTE = """seta AS (
   SELECT id, first_mjd, last_mjd, ST_GEOGPOINT(IF(ra > 180, ra - 360, ra), dec) AS g
-  FROM UNNEST(@ids) AS id WITH OFFSET i
-  JOIN UNNEST(@ras) AS ra WITH OFFSET j ON i = j
-  JOIN UNNEST(@decs) AS dec WITH OFFSET k ON i = k
-  JOIN UNNEST(@firsts) AS first_mjd WITH OFFSET l ON i = l
-  JOIN UNNEST(@lasts) AS last_mjd WITH OFFSET m ON i = m
+  FROM (
+    SELECT CAST(v[OFFSET(0)] AS INT64) AS id,
+           CAST(v[OFFSET(1)] AS FLOAT64) AS ra,
+           CAST(v[OFFSET(2)] AS FLOAT64) AS dec,
+           CAST(v[OFFSET(3)] AS FLOAT64) AS first_mjd,
+           CAST(v[OFFSET(4)] AS FLOAT64) AS last_mjd
+    FROM (SELECT SPLIT(line, ',') AS v FROM UNNEST(@seta) AS line)
+  )
 )"""
 
 _POINT = "ST_GEOGPOINT(IF({ra} > 180, {ra} - 360, {ra}), {dec})"
@@ -221,7 +277,7 @@ objs AS (
     SELECT diaObjectId, object_ra, object_dec,
            MIN(midpointMjdTai) OVER w AS first_det,
            MAX(midpointMjdTai) OVER w AS last_det,
-           COUNT(diaSourceId)  OVER w AS n_det,
+           COUNT(DISTINCT diaSourceId) OVER w AS n_det,
            ROW_NUMBER() OVER (PARTITION BY diaObjectId ORDER BY midpointMjdTai DESC) AS rn
     FROM alerts
     WINDOW w AS (PARTITION BY diaObjectId)
@@ -264,11 +320,12 @@ comp AS (
 bint AS (
   SELECT seta_id, diaObjectId,
          MIN(midpointMjdTai) AS b_first, MAX(midpointMjdTai) AS b_last,
-         COUNT(diaSourceId) AS n_det,
+         COUNT(DISTINCT diaSourceId) AS n_det,
          ARRAY_AGG(STRUCT(object_ra, object_dec)
                    ORDER BY midpointMjdTai DESC LIMIT 1)[OFFSET(0)] AS latest,
          ANY_VALUE(a_first) AS a_first, ANY_VALUE(a_last) AS a_last
-  FROM comp
+  FROM (SELECT DISTINCT seta_id, a_first, a_last, diaObjectId FROM comp)
+  JOIN alerts USING (diaObjectId)
   GROUP BY seta_id, diaObjectId
 ),
 pairs AS (
@@ -309,6 +366,17 @@ def alerts_cte(tables: list[str], *, project: str, dataset: str) -> str:
         DETECTION_SQL.format(table=f"{project}.{dataset}.{table}").strip() for table in tables
     )
     return f"alerts AS (\n{branches}\n)"
+
+
+def _set_a_lines(set_a: pd.DataFrame) -> list[str]:
+    """One "id,ra,dec,first,last" per object; ``repr`` keeps every digit of a float."""
+    ids = [int(v) for v in set_a["diaObjectId"]]
+    columns = ("ra", "dec", "firstDiaSourceMjdTai", "lastDiaSourceMjdTai")
+    values = (set_a[name].astype(float).tolist() for name in columns)
+    return [
+        f"{i},{ra!r},{dec!r},{first!r},{last!r}"
+        for i, ra, dec, first, last in zip(ids, *values, strict=True)
+    ]
 
 
 def build_sql(
@@ -352,7 +420,7 @@ def _publish_dates(lower_mjd: float | None, windows: TableWindows) -> tuple[str,
 
 
 class PittGooglePartB:
-    """Part B over Pitt-Google's BigQuery tables; one query per run."""
+    """Part B over Pitt-Google's BigQuery tables; one query, or one per part of a large Set A."""
 
     name = "pittgoogle"
 
@@ -365,7 +433,7 @@ class PittGooglePartB:
             "strategies": "pairs (default: both tests in BigQuery, only pairs returned) | "
             "cone (nearby detections returned, tests here) | "
             "pixels (everything in Set A's pixels returned, tests here)",
-            "requests_per_run": "1 query",
+            "requests_per_run": "1 query (a Set A too long for one: 1 per part)",
             "manual_steps": "none",
             "coverage": "2026-02-12 onward, tables read at run time",
             "intervals": "from the detection rows themselves (one alert per detection)",
@@ -377,6 +445,51 @@ class PittGooglePartB:
     # Every strategy issues its query here.
 
     def _query(
+        self,
+        set_a: pd.DataFrame,
+        *,
+        config: PipelineConfig,
+        strategy: str,
+        method: str,
+        start_mjd: float | None,
+        end_mjd: float,
+        dry_run_only: bool = False,
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
+        """Ask one query, or one per part of a Set A too long for it, and join the answers."""
+
+        def ask(part: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
+            return self._query_part(
+                part,
+                config=config,
+                strategy=strategy,
+                method=method,
+                start_mjd=start_mjd,
+                end_mjd=end_mjd,
+                dry_run_only=dry_run_only,
+            )
+
+        parts = question_parts(set_a, config, ids_only=strategy in ("seta_alerts", "pixels"))
+        if len(parts) == 1:
+            return ask(set_a)
+        logger.info("pitt-google %s: Set A of %d in %d parts", strategy, len(set_a), len(parts))
+        discover_table_windows(config)  # once, before the parts are asked together
+        started = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=min(len(parts), PARTS_AT_ONCE)) as pool:
+            answers = list(pool.map(ask, parts))
+        stats = {
+            **answers[0][1],
+            "parts": len(parts),
+            "pixels": int(search_pixels(set_a, config).size),
+            "query_seconds": round(time.perf_counter() - started, 1),
+        }
+        if dry_run_only:
+            return pd.DataFrame(), stats
+        filled = [frame for frame, _ in answers if len(frame)]
+        frame = pd.concat(filled, ignore_index=True) if filled else answers[0][0]
+        stats["rows_returned"] = len(frame)
+        return frame, stats
+
+    def _query_part(
         self,
         set_a: pd.DataFrame,
         *,
@@ -420,10 +533,7 @@ class PittGooglePartB:
             "upper_mjd": float(min(end_mjd, associate.OPEN_END_MJD)),
             "pixels": pixels.tolist(),
             "ids": [int(v) for v in set_a["diaObjectId"]],
-            "ras": [float(v) for v in set_a["ra"]],
-            "decs": [float(v) for v in set_a["dec"]],
-            "firsts": [float(v) for v in set_a.get("firstDiaSourceMjdTai", pd.Series(dtype=float))],
-            "lasts": [float(v) for v in set_a.get("lastDiaSourceMjdTai", pd.Series(dtype=float))],
+            "seta": _set_a_lines(set_a) if "@seta" in sql else [],
             "m_per_arcsec": METRES_PER_ARCSEC,
             "radius_m": radius * METRES_PER_ARCSEC,
             "radius_wide_m": (pair.radius_arcsec + config.associate.alert_buffer_arcsec)
@@ -624,7 +734,13 @@ class PittGooglePartB:
             )
 
         groups = associate._build_groups(objects, links, method=method, anchors=anchors)
-        set_b = associate.assemble_setb(set_a, objects, links, method=method)
+        # Set B gives Set A objects the positions the search used.
+        searched_pos = a_rows.set_index(a_rows["diaObjectId"].astype("int64"))
+        set_a_b = set_a.copy()
+        a_ids = set_a_b["diaObjectId"].astype("int64")
+        for col in ("ra", "dec"):
+            set_a_b[col] = a_ids.map(searched_pos[col]).astype(float).to_numpy()
+        set_b = associate.assemble_setb(set_a_b, objects, links, method=method)
         stats["local_seconds"] = round(time.perf_counter() - started, 1)
         stats["backend"] = self.name
         stats["candidates"] = len(set_a)
@@ -650,8 +766,21 @@ _OBJECT_COLUMNS = [
 
 
 def _set_a_rows(set_a: pd.DataFrame, own_alerts: pd.DataFrame) -> pd.DataFrame:
-    """Return Set A as object rows: Set A's positions, spans from its own alerts."""
+    """Return Set A as object rows: spans from its own alerts, and the object
+    position from its latest alert, like every companion's. An object without
+    an alert here keeps the position Set A gave it."""
     rows = set_a.drop_duplicates(subset="diaObjectId").copy()
+    if {"object_ra", "object_dec"} <= set(own_alerts.columns) and not own_alerts.empty:
+        latest = (
+            own_alerts.dropna(subset=["object_ra", "object_dec"])
+            .sort_values(["midpointMjdTai", "diaSourceId"])
+            .drop_duplicates("diaObjectId", keep="last")
+        )
+        latest = latest.set_index(latest["diaObjectId"].astype("int64"))
+        ids = rows["diaObjectId"].astype("int64")
+        for col, src in (("ra", "object_ra"), ("dec", "object_dec")):
+            own = ids.map(latest[src]).astype(float)
+            rows[col] = own.fillna(rows[col].astype(float)).to_numpy()
     return associate.spans_from_alerts(rows, own_alerts)[_OBJECT_COLUMNS]
 
 

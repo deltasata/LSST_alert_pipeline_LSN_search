@@ -64,6 +64,7 @@ class FakeHttp:
         self.no_stamp = no_stamp or set()
         self.queries: list[str] = []
         self.uploads: list[bool] = []
+        self.upload_names: list[set[str]] = []
         self.stamp_requests: list[dict[str, str]] = []
         self.script: list[Reply] = []  # replies to hand out first, in order
 
@@ -73,6 +74,7 @@ class FakeHttp:
         if url.endswith("/sync"):
             self.queries.append(kwargs["data"]["QUERY"])
             self.uploads.append(kwargs.get("files") is not None)
+            self.upload_names.append(set(kwargs.get("files") or {}))
             return self.answer(kwargs["data"]["QUERY"])
         params = kwargs["params"]
         self.stamp_requests.append(params)
@@ -112,11 +114,38 @@ def test_an_object_list_goes_up_with_the_query_and_names_come_back_ours(
     assert http.uploads[0] is True and "TAP_UPLOAD.ids" in http.queries[0]
 
 
+def test_detections_never_sent_as_alerts_are_left_out_of_the_histories(
+    cfg: PipelineConfig,
+) -> None:
+    """ALeRCE lists some detections Rubin never sent as alerts (no images): they must
+    not count, nor set an object's first and last date."""
+    http = FakeHttp(
+        lambda q: Reply(
+            text="diaobjectid,diasourceid,midpointmjdtai,ra,dec,has_stamp\n"
+            "7,70,61300.5,10.0,-5.0,False\n"
+            "7,71,61350.5,10.0,-5.0,True\n"
+        )
+    )
+    frame = pool(cfg, http).fetch_source_histories([7])
+    assert "has_stamp" in http.queries[0]
+    assert frame["diaSourceId"].tolist() == [71]
+    assert "has_stamp" not in frame.columns
+
+
 def test_long_lists_are_sent_in_pieces(cfg: PipelineConfig) -> None:
     cfg.pool.alerce.upload_chunk_size = 2
     http = FakeHttp(lambda q: Reply(text="diaobjectid,diasourceid,midpointmjdtai,ra,dec\n"))
     pool(cfg, http).fetch_source_histories([1, 2, 3, 4, 5])
     assert len(http.queries) == 3
+
+
+@pytest.mark.parametrize(
+    "body", ["<html><body>maintenance</body></html>", "Bad gateway", '{"error": "busy"}']
+)
+def test_an_answer_that_is_not_a_table_is_an_error(cfg: PipelineConfig, body: str) -> None:
+    """Read as a table it would be one without rows: "no alerts in this window"."""
+    with pytest.raises(PoolUnavailableError, match="not a table"):
+        pool(cfg, FakeHttp(lambda q: Reply(text=body))).fetch_source_histories([1])
 
 
 def test_too_many_requests_is_waited_out_then_reported(cfg: PipelineConfig) -> None:
@@ -140,6 +169,25 @@ def test_a_broker_fault_is_retried_and_a_refused_query_says_why(cfg: PipelineCon
     http.script = [Reply(400, "Could not parse your query")]
     with pytest.raises(PoolUnavailableError, match="Could not parse"):
         pool(cfg, http).run_adql("SELEC 1")
+
+
+def test_a_silent_broker_is_asked_again_only_as_often_as_set(cfg: PipelineConfig) -> None:
+    from requests.exceptions import ReadTimeout
+
+    class Silent(FakeHttp):
+        asked = 0
+
+        def request(self, method: str, url: str, **kwargs: Any) -> Reply:
+            self.asked += 1
+            raise ReadTimeout("no answer")
+
+    cfg.pool.alerce.retry_pause_s = 0
+    for allowed, asked in ((None, cfg.pool.alerce.retries + 1), (0, 1), (1, 2)):
+        cfg.pool.alerce.retries_after_silence = allowed
+        http = Silent()
+        with pytest.raises(PoolUnavailableError, match="ReadTimeout"):
+            pool(cfg, http).run_adql("SELECT 1")
+        assert http.asked == asked
 
 
 def test_an_answer_at_the_row_limit_is_not_trusted(cfg: PipelineConfig) -> None:
@@ -166,42 +214,65 @@ def test_requests_are_spaced_by_the_configured_pace(cfg: PipelineConfig) -> None
 # ---------------------------------------------------------------------------
 
 CONE_HEADER = (
-    "anchor,diaobjectid,meanra,meandec,dia_ra,dia_dec,firstdiasourcemjdtai,"
-    "lastdiasourcemjdtai,ndiasources\n"
+    "anchor,diaobjectid,sid,meanra,meandec,firstdiasourcemjdtai,lastdiasourcemjdtai,ndiasources\n"
 )
+DIA_HEADER = "diaobjectid,dia_ra,dia_dec\n"
 
 
-def test_searches_are_bundled_and_cut_on_rubins_position(cfg: PipelineConfig) -> None:
-    cfg.pool.alerce.cones_per_query = 2
+def test_positions_go_up_as_a_table_and_are_cut_on_rubins_position(cfg: PipelineConfig) -> None:
+    cfg.pool.alerce.positions_per_upload = 2
     arcsec = 1 / 3600
 
     def answer(query: str) -> Reply:
-        rows = ""
-        if "SELECT 0 AS anchor" in query:
+        if "TAP_UPLOAD.cat" in query:
+            if sum("TAP_UPLOAD.cat" in q for q in http.queries) > 1:
+                return Reply(text=CONE_HEADER)  # the second table: "c" alone, nothing near
             # itself; a companion at 5"; one whose mean position is inside the
-            # widened search but whose Rubin position is at 11", to be cut
-            rows += "0,100,10.0,0.0,10.0,0.0,61340.0,61350.0,5\n"
-            rows += f"0,101,10.0,{5 * arcsec},10.0,{5 * arcsec},61341.0,61351.0,3\n"
-            rows += f"0,102,10.0,{9.5 * arcsec},10.0,{11 * arcsec},61341.0,61351.0,2\n"
-        return Reply(text=CONE_HEADER + rows)
+            # widened search but whose Rubin position is at 11", to be cut; one of
+            # another survey; one first seen after the stop date
+            return Reply(
+                text=CONE_HEADER
+                + "0,100,1,10.0,0.0,61340.0,61350.0,5\n"
+                + f"0,101,1,10.0,{5 * arcsec},61341.0,61351.0,3\n"
+                + f"0,102,1,10.0,{9.5 * arcsec},61341.0,61351.0,2\n"
+                + f"0,103,0,10.0,{2 * arcsec},61341.0,61351.0,9\n"
+                + f"0,104,1,10.0,{3 * arcsec},61500.0,61510.0,2\n"
+            )
+        assert "lsst_dia_object" in query
+        return Reply(
+            text=DIA_HEADER
+            + "100,10.0,0.0\n"
+            + f"101,10.0,{5 * arcsec}\n"
+            + f"102,10.0,{11 * arcsec}\n"
+            + f"104,10.0,{3 * arcsec}\n"
+        )
 
     http = FakeHttp(answer)
     frames, stats = pool(cfg, http).fetch_cones(
         [("a", 10.0, 0.0), ("b", 20.0, 0.0), ("c", 30.0, 0.0)], 10.0, stop_mjds={"a": 61400.0}
     )
-    assert len(http.queries) == 2, "three searches, two per query"
-    assert http.queries[0].count("UNION ALL") == 1
-    assert "CIRCLE('ICRS', 10.0000000, 0.0000000, 0.00333333)" in http.queries[0], (
-        "searched at radius + buffer = 12 arcsec"
-    )
-    assert "o.firstmjd <= 61400.000000" in http.queries[0]
-    assert stats == {"cones": 3, "failed": 0, "requests": 2}
+    assert len(http.queries) == 3, "two position tables of at most two, then Rubin's positions"
+    assert http.upload_names == [{"cat"}, {"cat"}, {"ids"}]
+    assert "0.00361111" in http.queries[0], "searched at radius + buffer = 13 arcsec"
+    assert stats == {"cones": 3, "failed": 0, "requests": 3}
     assert frames["a"]["diaObjectId"].tolist() == [100, 101]
     assert frames["a"]["separation_arcsec"].round(3).tolist() == [0.0, 5.0]
     assert frames["b"].empty and frames["c"].empty
 
 
-def test_a_failed_bundle_is_counted_and_part_b_refuses_to_continue(cfg: PipelineConfig) -> None:
+def test_the_position_search_has_no_survey_condition_and_no_second_table(
+    cfg: PipelineConfig,
+) -> None:
+    http = FakeHttp(lambda q: Reply(text=CONE_HEADER if "TAP_UPLOAD.cat" in q else DIA_HEADER))
+    pool(cfg, http).fetch_cones([("a", 10.0, 0.0)], 10.0, stop_mjds={"a": 61400.0})
+    search = http.queries[0]
+    assert "TAP_UPLOAD.cat" in search and "CONTAINS" in search
+    assert "sid =" not in search and "WHERE" not in search
+    assert search.count("JOIN") == 1 and "lsst_dia_object" not in search
+    assert "firstmjd <=" not in search, "the stop date is applied afterwards"
+
+
+def test_a_failed_search_is_counted_and_part_b_refuses_to_continue(cfg: PipelineConfig) -> None:
     cfg.pool.alerce.retries = 0
 
     def answer(query: str) -> Reply:
@@ -233,9 +304,11 @@ def test_part_b_through_alerce_finds_the_companion_outside_set_a(cfg: PipelineCo
         if "CIRCLE" in query:
             return Reply(
                 text=CONE_HEADER
-                + "0,100,10.0,0.0,10.0,0.0,61340.0,61350.0,2\n"
-                + f"0,101,10.0,{3 * arcsec},10.0,{3 * arcsec},61345.0,61355.0,2\n"
+                + "0,100,1,10.0,0.0,61340.0,61350.0,2\n"
+                + f"0,101,1,10.0,{3 * arcsec},61345.0,61355.0,2\n"
             )
+        if "lsst_dia_object" in query:
+            return Reply(text=DIA_HEADER + f"100,10.0,0.0\n101,10.0,{3 * arcsec}\n")
         if "TAP_UPLOAD" in query:  # the alerts of whichever objects were asked for
             return Reply(
                 text="diaobjectid,diasourceid,midpointmjdtai,ra,dec\n"
@@ -446,6 +519,68 @@ def test_only_the_alert_right_after_a_lacking_one_is_suspect() -> None:
     lacking = chosen[chosen["diaSourceId"].isin([11, 12, 21])]
     assert bulk.lasair_suspects(chosen, lacking)["diaSourceId"].tolist() == [13]
     assert bulk.lasair_suspects(chosen, chosen.iloc[0:0]).empty
+
+
+def test_the_alert_after_a_gap_is_found_with_ids_of_18_digits() -> None:
+    """Such a number changes its last digits when it passes through a decimal."""
+    ids = [171361142472442023, 171361142606135525, 171361142739829027]
+    assert int(float(ids[1])) != ids[1]
+    chosen = pd.DataFrame(
+        {
+            "diaObjectId": 170028514650095705,
+            "diaSourceId": pd.Series(ids, dtype="int64"),
+            "midpointMjdTai": [1.0, 2.0, 3.0],
+            "band": "r",
+        }
+    )
+    assert bulk.lasair_suspects(chosen, chosen.iloc[:1])["diaSourceId"].tolist() == [ids[1]]
+
+
+def test_a_gap_is_remembered_when_the_download_is_repeated(
+    cfg: PipelineConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second broker gives the lacking alert and then nothing more; the
+    repeated download must still not take Lasair's image for the next alert."""
+    from lenssn.lasair_stamps import LasairStampError
+
+    lc = tmp_path / "lightcurves_pittgoogle.parquet"
+    detections().to_parquet(lc, index=False)
+    monkeypatch.setattr(bulk, "download_lightcurves", lambda *a, **k: lc)
+    plane = np.zeros((30, 30), dtype="float32")
+
+    class Lasair:
+        def fetch_triplet(self, dia_source_id: int) -> dict[str, Any]:
+            if dia_source_id == 5001:
+                raise LasairStampError("4 bytes", status=200, missing=True)
+            return {"science": plane, "template": plane, "difference": plane}
+
+    whole = bulk.stamps_alerce
+
+    def only_the_gap(frame: pd.DataFrame, **kwargs: Any) -> dict[str, Any]:
+        return whole(frame[frame["diaSourceId"] == 5001], **kwargs)
+
+    def run() -> dict[str, Any]:
+        return bulk.download_full_alerts(
+            pd.DataFrame({"diaObjectId": [1000]}),
+            config=cfg,
+            out_dir=tmp_path,
+            route="lasair",
+            lightcurve_route="pittgoogle",
+            stamp_client=Lasair(),
+            alerce_broker=pool(cfg, FakeHttp()),
+            progress=False,
+        )
+
+    stamps = tmp_path / "stamps_lasair"
+    monkeypatch.setattr(bulk, "stamps_alerce", only_the_gap)
+    run()
+    assert not bulk.stamp_path(stamps, 1000, 5002).is_file()
+    monkeypatch.setattr(bulk, "stamps_alerce", whole)
+    assert run()["lasair_suspect_alerts"] == 1
+    with np.load(bulk.stamp_path(stamps, 1000, 5002)) as z:
+        assert str(z["source"]) == "alerce" and float(z["science"][0, 0]) == 5002.0
+    third = run()
+    assert third["lasair_suspect_alerts"] == 0 and "stamps_fallback_alerce" not in third
 
 
 def test_a_refusal_by_lasair_makes_no_alert_suspect(tmp_path: Path) -> None:

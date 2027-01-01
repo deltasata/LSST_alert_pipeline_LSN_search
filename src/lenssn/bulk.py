@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import io
+import itertools
 import json
 import threading
 import time
@@ -23,6 +24,8 @@ import pandas as pd
 from lenssn.logging_utils import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover
+    from collections.abc import Callable, Sequence
+
     from lenssn.config import PipelineConfig
 
 logger = get_logger("bulk")
@@ -160,6 +163,8 @@ def lightcurves_pittgoogle(
     )
     if frame.empty:
         return pd.DataFrame(columns=LIGHTCURVE_COLUMNS + LOCATION_COLUMNS)
+    # The archive can hold the same alert twice.
+    frame = frame.drop_duplicates("diaSourceId", ignore_index=True)
     return frame[LIGHTCURVE_COLUMNS + LOCATION_COLUMNS]
 
 
@@ -527,11 +532,39 @@ def lasair_suspects(chosen: pd.DataFrame, lacking: pd.DataFrame) -> pd.DataFrame
     if lacking.empty:
         return chosen.iloc[0:0]
     ordered = chosen.sort_values(["diaObjectId", "midpointMjdTai"])
-    following = ordered.groupby("diaObjectId")["diaSourceId"].shift(-1)
+    # Whole numbers that may be empty: a plain shift turns 18-digit ids into
+    # decimals, which hold only about 16 digits.
+    ids = ordered["diaSourceId"].astype("Int64")
+    following = ids.groupby(ordered["diaObjectId"]).shift(-1)
     is_lacking = ordered["diaSourceId"].isin(set(lacking["diaSourceId"]))
     suspect_ids = set(following[is_lacking].dropna().astype("int64"))
     suspect_ids -= set(lacking["diaSourceId"])
     return ordered[ordered["diaSourceId"].isin(suspect_ids)]
+
+
+def _lasair_gaps(stamps_dir: Path, lacking: Sequence[int]) -> set[int]:
+    """The alerts Lasair had no image for, in this pass and in earlier ones.
+
+    Kept beside the stamps: once a gap has been filled from the second broker,
+    Lasair is not asked for it again and would no longer report it, although
+    its file for the next alert is still wrong.
+    """
+    record = Path(stamps_dir) / "lasair_lacking.json"
+    gaps = {int(a) for a in lacking}
+    if record.is_file():
+        gaps |= {int(a) for a in json.loads(record.read_text())}
+    if gaps:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps(sorted(gaps)))
+    return gaps
+
+
+def _is_lasair_file(path: Path) -> bool:
+    """True for a stamp file made from Lasair's images (no ``source`` in it)."""
+    if not path.is_file():
+        return False
+    with np.load(path) as stamps:
+        return "source" not in stamps.files
 
 
 def stamps_lasair(
@@ -540,6 +573,7 @@ def stamps_lasair(
     client: Any,
     out_dir: Path,
     max_workers: int = 16,
+    give_up_after: int = 50,
     force: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
@@ -547,7 +581,8 @@ def stamps_lasair(
 
     Three small downloads per detection, on connections that stay open. A
     detection Lasair holds no image for is counted with that reason. If Lasair
-    refuses (HTTP 401, 403 or 429) no further image is requested; a re-run
+    refuses (HTTP 401, 403 or 429), or gives no answer for ``give_up_after``
+    detections in a row (0: never), no further image is requested; a re-run
     resumes from there.
     """
     from lenssn.lasair_stamps import LasairRefusedError, LasairStampError
@@ -566,11 +601,17 @@ def stamps_lasair(
     reasons: collections.Counter[str] = collections.Counter()
     lacking_ids: list[int] = []
     refused = threading.Event()
+    silent = threading.Event()
+    in_a_row = itertools.count(1)  # detections without an answer since the last answer
 
     def one(item: tuple[Any, Path]) -> bool:
+        nonlocal in_a_row
         row, destination = item
         if refused.is_set():
             reasons["not asked for: Lasair had refused"] += 1
+            return False
+        if silent.is_set():
+            reasons["not asked for: Lasair had stopped answering"] += 1
             return False
         try:
             planes = client.fetch_triplet(int(row.diaSourceId))
@@ -582,14 +623,19 @@ def stamps_lasair(
             return False
         except LasairStampError as exc:
             if exc.missing:
+                in_a_row = itertools.count(1)
                 reasons["Lasair has no image for this alert"] += 1
                 lacking_ids.append(int(row.diaSourceId))
             elif exc.status is None or exc.status >= 500:
                 reasons["Lasair error, worth re-running"] += 1
+                if next(in_a_row) == give_up_after:
+                    logger.error("Lasair gave no answer %d times in a row; stopping", give_up_after)
+                    silent.set()
             else:
                 reasons[f"Lasair HTTP {exc.status}"] += 1
             logger.warning("stamps failed for %s: %s", int(row.diaSourceId), exc)
             return False
+        in_a_row = itertools.count(1)
         _write_stamps(
             destination,
             planes,
@@ -936,6 +982,7 @@ def download_full_alerts(
     stamp_client: Any = None,
     alerce_broker: Any = None,
     babamul_broker: Any = None,
+    on_fallback: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Light curves, full records and the stamp series for Set B.
 
@@ -945,8 +992,9 @@ def download_full_alerts(
 
     ``max_objects`` limits the run to the first N objects of Set B.
     ``epochs_per_object`` is ``"all"`` or an integer for the first N
-    detections of each object. Returns the run's statistics, also written to
-    ``manifest.json``.
+    detections of each object. ``on_fallback`` is called with the number of
+    alerts about to be fetched from the second broker, which is much slower.
+    Returns the run's statistics, also written to ``manifest.json``.
     """
     route = route or config.partc.full_route
     if route not in STAMP_ROUTES:
@@ -1010,21 +1058,20 @@ def download_full_alerts(
             client=stamp_client or LasairStampClient.from_config(config),
             out_dir=stamps_dir,
             max_workers=config.partc.lasair_max_workers,
+            give_up_after=config.partc.lasair_give_up_after,
             force=force,
             progress=progress,
         )
         # Alerts Lasair has no image for are fetched from a second broker into
         # the same folder; each such file records source="alerce".
-        lacking = (
-            stats["stamps"].get("failure_reasons", {}).get("Lasair has no image for this alert", 0)
-        )
-        if lacking and config.partc.lasair_fallback != "alerce":
+        gaps = _lasair_gaps(stamps_dir, stats["stamps"].get("lacking_alerts", []))
+        if gaps and config.partc.lasair_fallback != "alerce":
             logger.warning(
                 "Lasair lacks %d alert(s) and no second broker is set (partc.lasair_fallback). "
                 "Lasair's image for the NEXT alert of each such object is known to be wrong.",
-                lacking,
+                len(gaps),
             )
-        if lacking and config.partc.lasair_fallback == "alerce":
+        if gaps and config.partc.lasair_fallback == "alerce":
             missing = chosen[
                 [
                     not stamp_path(stamps_dir, int(o), int(s)).is_file()
@@ -1036,12 +1083,14 @@ def download_full_alerts(
             # the alerts from the second broker. Only alerts Lasair reported
             # as lacking count; one missing after a refusal or an error says
             # nothing about its neighbour.
-            said_lacking = chosen[
-                chosen["diaSourceId"].isin(stats["stamps"].get("lacking_alerts", []))
+            suspects = lasair_suspects(chosen, chosen[chosen["diaSourceId"].isin(gaps)])
+            files = [
+                stamp_path(stamps_dir, int(o), int(s))
+                for o, s in zip(suspects["diaObjectId"], suspects["diaSourceId"], strict=True)
             ]
-            suspects = lasair_suspects(chosen, said_lacking)
+            suspects = suspects[np.array([_is_lasair_file(f) for f in files], dtype=bool)]
             for o, s in zip(suspects["diaObjectId"], suspects["diaSourceId"], strict=True):
-                stamp_path(stamps_dir, int(o), int(s)).unlink(missing_ok=True)
+                stamp_path(stamps_dir, int(o), int(s)).unlink()
             stats["lasair_suspect_alerts"] = len(suspects)
             if len(suspects):
                 logger.warning(
@@ -1051,15 +1100,18 @@ def download_full_alerts(
                 )
             missing = pd.concat([missing, suspects], ignore_index=True)
             try:
-                stats["stamps_fallback_alerce"] = stamps_alerce(
-                    missing,
-                    broker=alerce_broker or _alerce(config),
-                    out_dir=stamps_dir,
-                    extra_layers=config.partc.alerce_extra_layers,
-                    max_alerts=config.partc.alerce_max_alerts_per_run,
-                    force=force,
-                    progress=progress,
-                )
+                if len(missing):
+                    if on_fallback is not None:
+                        on_fallback(len(missing))
+                    stats["stamps_fallback_alerce"] = stamps_alerce(
+                        missing,
+                        broker=alerce_broker or _alerce(config),
+                        out_dir=stamps_dir,
+                        extra_layers=config.partc.alerce_extra_layers,
+                        max_alerts=config.partc.alerce_max_alerts_per_run,
+                        force=force,
+                        progress=progress,
+                    )
             except Exception as exc:  # the fallback must not cost the main run
                 logger.warning("ALeRCE fallback for %d alerts failed: %s", len(missing), exc)
                 stats["stamps_fallback_alerce"] = {"error": str(exc)[:200]}

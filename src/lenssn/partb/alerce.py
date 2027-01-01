@@ -1,11 +1,12 @@
-"""Part B via ALeRCE: many position searches bundled into each query.
+"""Part B via ALeRCE: the Set A positions sent as uploaded tables.
 
 ALeRCE indexes the mean position of an object's detections, up to about
 1 arcsec from Rubin's object position. The search is therefore widened by
-``pool.alerce.position_buffer_arcsec`` and the exact cut is made on Rubin's
-position. First and last detection, and the detection count, are computed
-from the alerts. ALeRCE limits requests per network address and closes for
-about five minutes when the limit is passed; the pace is set in ``pool.alerce``.
+``pool.alerce.position_buffer_arcsec``; Method 1 then compares the mean positions
+of the objects' alerts up to T2, Method 2 the positions of the alerts. First and
+last detection, and the detection count, are computed from the alerts. ALeRCE
+limits requests per network address and closes for about five minutes when the
+limit is passed; the pace is set in ``pool.alerce``.
 """
 
 from __future__ import annotations
@@ -35,10 +36,11 @@ class AlercePartB:
             "backend": self.name,
             "broker": "ALeRCE query service (TAP)",
             "access": (
-                f"{settings.cones_per_query} position searches per query, one query at a time"
+                f"{settings.positions_per_upload} positions per uploaded table, one query at a time"
             ),
             "requests_per_run": (
-                f"Set A / {settings.cones_per_query} searches + a few for the alerts"
+                f"Set A / {settings.positions_per_upload} searches + a few for the positions "
+                "and the alerts"
             ),
             "manual_steps": "none",
             "coverage": "2025-10-23 onward",
@@ -56,7 +58,7 @@ class AlercePartB:
         broker: Any | None = None,
         **unsupported: Any,
     ) -> PartBResult:
-        """Build Set B from Set A with bundled position searches."""
+        """Build Set B from Set A with position searches on uploaded tables."""
         if unsupported:
             raise PartBError(f"the ALeRCE route takes no {sorted(unsupported)} option")
         check_set_a(set_a)
@@ -74,15 +76,18 @@ class AlercePartB:
                 raise
             raise PartBUnavailableError(f"ALeRCE search failed: {exc}") from exc
         if stats.get("failed"):
-            # A failed batch leaves up to cones_per_query Set A objects
-            # without their companions.
+            # A failed search leaves up to positions_per_upload Set A
+            # objects without their companions.
             raise PartBUnavailableError(
                 f"{stats['failed']} of {len(set_a)} ALeRCE position searches failed; "
                 f"Set B would be incomplete. Re-run."
             )
 
         set_b = associate.assemble_setb(
-            set_a, objects, links, method=config.associate.spatial_method
+            associate.at_positions_of(set_a, objects),
+            objects,
+            links,
+            method=config.associate.spatial_method,
         )
         stats["backend"] = self.name
         stats["candidates"] = len(set_a)

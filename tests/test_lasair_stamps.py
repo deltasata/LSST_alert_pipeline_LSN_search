@@ -150,6 +150,39 @@ def test_a_refusal_stops_the_run_asking(tmp_path: Path) -> None:
     assert stats["failure_reasons"]["not asked for: Lasair had refused"] == 39
 
 
+def test_no_answer_many_times_in_a_row_stops_the_run_asking(tmp_path: Path) -> None:
+    """A Lasair that is down must not be waited for alert after alert."""
+    client = Recorded({"_cutout": [(503, b"")]})
+    stats = bulk.stamps_lasair(
+        detections(20),
+        client=client,
+        out_dir=tmp_path,
+        max_workers=1,
+        give_up_after=5,
+        progress=False,
+    )
+    assert stats["failed"] == 20 and stats["written"] == 0
+    assert stats["failure_reasons"] == {
+        "Lasair error, worth re-running": 5,
+        "not asked for: Lasair had stopped answering": 15,
+    }
+    assert len(client.asked) == 5 * 3  # one image per alert, each tried three times
+
+
+def test_answers_in_between_keep_the_run_going(tmp_path: Path) -> None:
+    faults = {f"/{5000 + i}_": [(503, b"")] for i in range(20) if i % 4}
+    stats = bulk.stamps_lasair(
+        detections(20),
+        client=Recorded(faults),
+        out_dir=tmp_path,
+        max_workers=1,
+        give_up_after=5,
+        progress=False,
+    )
+    assert stats["written"] == 5 and stats["failed"] == 15
+    assert stats["failure_reasons"] == {"Lasair error, worth re-running": 15}
+
+
 def test_the_full_product_runs_through_the_lasair_route(
     cfg: PipelineConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

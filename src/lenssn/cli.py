@@ -387,6 +387,11 @@ def _print_parta(summary: dict[str, Any]) -> None:
         f"{summary['a0_with_sherlock_row']:,} with a Sherlock row; "
         f"{summary['lasair_calls']} Lasair calls"
     )
+    if summary.get("first_alert_before_window"):
+        typer.echo(
+            f"       {summary['first_alert_before_window']:,} removed: first alert before "
+            "T1 - L (Lasair's first detection left it out)"
+        )
     count = summary.get("count") or {}
     if count:
         typer.echo(

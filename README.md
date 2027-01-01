@@ -35,7 +35,9 @@ For a window [T1, T2] (as shipped, the last 100 days):
 1. **A00**: every object with an alert observed in [T1, T2] (Pitt-Google).
 2. **A0**: the objects first detected in [T1, T2] (Lasair), that are in A00.
    `lookback_days` also admits objects first detected up to that many days
-   before T1, if they have an alert in [T1, T2].
+   before T1, if they have an alert in [T1, T2]. Lasair's first detection can
+   leave out older alerts, so an object whose first alert at Pitt-Google is
+   earlier than that is removed.
 3. **Set A**: A0 after the filter, set in `sherlock_filter` of
    `config/pipeline.yaml`. As shipped: Galactic latitude |b| > 5°, at least 2
    alerts observed up to T2, no TNS name, Sherlock class not one of VS, CV, BS,
@@ -54,7 +56,7 @@ Two spatial methods, selectable per run:
 
 | method | compares |
 |---|---|
-| **Method 1** (`object`) | the objects' representative positions: associated if within the radius |
+| **Method 1** (`object`) | the objects' representative positions: associated if within the radius. Pitt-Google route: Rubin's object position in the latest alert up to T2. Babamul, ALeRCE and Fink routes: the mean position of the object's alerts up to T2 |
 | **Method 2** (`alert`) | the positions of the individual alerts: associated if any pair of alerts is within the radius |
 
 Then a temporal condition on the two objects' observation intervals

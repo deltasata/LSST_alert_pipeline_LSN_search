@@ -52,10 +52,11 @@ pool:
     rate_limit_waits: 4 # such pauses before giving up
     retries: 3
     retry_pause_s: 2
-    cones_per_query: 200 # position searches written into one query
+    positions_per_upload: 5000 # positions sent in one uploaded table (Part B)
     # The search runs on ALeRCE's mean position, the cut on Rubin's object
-    # position; the two differ by up to about 1.2 arcsec.
-    position_buffer_arcsec: 2.0
+    # position; the two differ by up to about 1.2 arcsec. The position a search
+    # is given can be off by as much again.
+    position_buffer_arcsec: 3.0
     upload_chunk_size: 20000 # objects per uploaded list
     max_rows: 1000000 # ALeRCE's limit for one answer
     window_chunk_days: 2.0
@@ -206,7 +207,7 @@ pair_search:
 # Part B: which route runs. All share the criteria (lenssn/associate.py)
 # and return the same columns.
 #   pittgoogle   one SQL query; metered, guarded by the cost guard
-#   alerce       position searches bundled into queries; free
+#   alerce       positions sent as uploaded tables; free
 #   babamul      1,000 positions per request; free, needs a token
 #   fink         one cone search per Set A object; free; refuses a Set A
 #                larger than pool.fink.max_requests_per_run
@@ -236,9 +237,9 @@ associate:
 
   # Method 2 over a cone service: the cone is centred on object positions
   # while the test is on alert positions, so the search radius is
-  # radius_arcsec + this buffer (twice the largest offset of an alert from
-  # its object position).
-  alert_buffer_arcsec: 2.0
+  # radius_arcsec + this buffer. With 2.0 a few pairs are lost whose objects
+  # stand more than 12 arcsec apart although two of their alerts are within 10.
+  alert_buffer_arcsec: 3.0
 
   # Concurrent cone searches (Fink route).
   max_workers: 8
@@ -285,6 +286,7 @@ partc:
   lasair_max_workers: 16 # connections held open at once
   lasair_timeout_s: 60
   lasair_retry_pause_s: 2 # first pause before a retry; each later one 3x longer
+  lasair_give_up_after: 50 # alerts in a row without an answer; then no more are asked for
   # AMPEL stamp route (no token; one request per alert).
   ampel_stamp_url: https://lsst-archive.ampel.zeuthen.desy.de/api/lsst/archive/v1
   ampel_max_workers: 4 # requests at once

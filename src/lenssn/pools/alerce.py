@@ -10,6 +10,7 @@ every request is paced by ``min_interval_s``.
 from __future__ import annotations
 
 import io
+import re
 import threading
 import time
 from collections.abc import Sequence
@@ -27,6 +28,7 @@ from lenssn.pools.base import (
     empty_pool,
     normalise,
 )
+from lenssn.stamp_sky import sky_numbers
 
 if TYPE_CHECKING:  # pragma: no cover
     from lenssn.config import AlercePoolConfig, PipelineConfig
@@ -60,9 +62,11 @@ JOIN alerce_tap.lsst_detection AS x
 
 HISTORY_SELECT = """
 SELECT c.oid AS diaObjectId, c.measurement_id AS diaSourceId, c.mjd AS midpointMjdTai,
-       c.ra AS ra, c.dec AS dec
+       c.ra AS ra, c.dec AS dec, x.has_stamp AS has_stamp
 FROM TAP_UPLOAD.ids AS u
 JOIN alerce_tap.detection AS c ON c.oid = u.oid AND c.sid = {sid}
+JOIN alerce_tap.lsst_detection AS x
+  ON x.oid = c.oid AND x.measurement_id = c.measurement_id AND x.sid = c.sid
 """
 
 FORCED_SELECT = """
@@ -86,14 +90,24 @@ JOIN alerce_tap.object AS o ON o.oid = u.oid AND o.sid = {sid}
 LEFT JOIN alerce_tap.lsst_dia_object AS d ON d.oid = o.oid
 """
 
+#: Position search around uploaded positions (``TAP_UPLOAD.cat``). A survey
+#: condition or a second table in this query makes ALeRCE slow (minutes
+#: instead of seconds), so both are applied afterwards.
 CONE_SELECT = (
-    "SELECT {key} AS anchor, o.oid AS diaObjectId, o.meanra AS meanra, o.meandec AS meandec, "
-    "d.ra AS dia_ra, d.dec AS dia_dec, o.firstmjd AS firstDiaSourceMjdTai, "
+    "SELECT c.anchor AS anchor, o.oid AS diaObjectId, o.sid AS sid, "
+    "o.meanra AS meanra, o.meandec AS meandec, o.firstmjd AS firstDiaSourceMjdTai, "
     "o.lastmjd AS lastDiaSourceMjdTai, o.n_det AS nDiaSources "
-    "FROM alerce_tap.object AS o LEFT JOIN alerce_tap.lsst_dia_object AS d ON d.oid = o.oid "
-    "WHERE o.sid = {sid} AND 1 = CONTAINS(POINT('ICRS', o.meanra, o.meandec), "
-    "CIRCLE('ICRS', {ra:.7f}, {dec:.7f}, {radius_deg:.8f})){stop}"
+    "FROM TAP_UPLOAD.cat AS c JOIN alerce_tap.object AS o "
+    "ON 1 = CONTAINS(POINT('ICRS', o.meanra, o.meandec), "
+    "CIRCLE('ICRS', c.ra, c.dec, {radius_deg:.8f}))"
 )
+
+#: Rubin's object position of uploaded objects.
+DIA_POSITION_SELECT = """
+SELECT d.oid AS diaObjectId, d.ra AS dia_ra, d.dec AS dia_dec
+FROM TAP_UPLOAD.ids AS u
+JOIN alerce_tap.lsst_dia_object AS d ON d.oid = u.oid
+"""
 
 WINDOW_SELECT = """
 SELECT o.oid AS diaObjectId, o.meanra AS meanra, o.meandec AS meandec,
@@ -149,6 +163,27 @@ def _id_table(ids: Sequence[int]) -> bytes:
     return buffer.getvalue()
 
 
+def _position_table(numbers: Sequence[int], ras: Sequence[float], decs: Sequence[float]) -> bytes:
+    """Numbered positions (degrees) in the format a TAP upload takes."""
+    from astropy.table import Table
+
+    buffer = io.BytesIO()
+    Table(
+        {
+            "anchor": np.asarray(list(numbers), dtype="int64"),
+            "ra": np.asarray(list(ras), dtype="float64"),
+            "dec": np.asarray(list(decs), dtype="float64"),
+        }
+    ).write(buffer, format="votable")
+    return buffer.getvalue()
+
+
+def sent_as_alert(frame: pd.DataFrame) -> pd.DataFrame:
+    """The rows of ALeRCE's detections that were sent as alerts (``has_stamp``)."""
+    sent = frame["has_stamp"].astype(str).str.lower().isin(["true", "t", "1"])
+    return frame[sent].reset_index(drop=True)
+
+
 class AlercePool:
     """ALeRCE's LSST database and stamp service."""
 
@@ -162,6 +197,7 @@ class AlercePool:
         max_rows_per_call=1_000_000,
         metered=False,
         has_real_data=True,
+        mean_positions=True,
     )
 
     def __init__(self, config: PipelineConfig, *, http: Any = None) -> None:
@@ -207,7 +243,13 @@ class AlercePool:
             except Exception as exc:
                 faults += 1
                 last = f"{type(exc).__name__}: {exc}"
-                if faults > settings.retries:
+                allowed = settings.retries
+                if (
+                    type(exc).__name__ == "ReadTimeout"
+                    and settings.retries_after_silence is not None
+                ):
+                    allowed = settings.retries_after_silence
+                if faults > allowed:
                     raise PoolUnavailableError(f"ALeRCE: {last} ({url})") from exc
                 time.sleep(settings.retry_pause_s * 3 ** (faults - 1))
                 continue
@@ -241,8 +283,11 @@ class AlercePool:
 
     # -- the query service ------------------------------------------------------
 
-    def run_adql(self, adql: str, *, ids: Sequence[int] | None = None) -> pd.DataFrame:
-        """Run one ADQL query; ``ids`` are uploaded as the table ``TAP_UPLOAD.ids``."""
+    def run_adql(
+        self, adql: str, *, ids: Sequence[int] | None = None, positions: bytes | None = None
+    ) -> pd.DataFrame:
+        """Run one ADQL query; ``ids`` are uploaded as the table ``TAP_UPLOAD.ids``,
+        ``positions`` (see :func:`_position_table`) as ``TAP_UPLOAD.cat``."""
         data = {
             "REQUEST": "doQuery",
             "LANG": "ADQL",
@@ -254,6 +299,9 @@ class AlercePool:
         if ids is not None:
             data["UPLOAD"] = "ids,param:ids"
             files = {"ids": ("ids.xml", _id_table(ids), "application/x-votable+xml")}
+        elif positions is not None:
+            data["UPLOAD"] = "cat,param:cat"
+            files = {"cat": ("cat.xml", positions, "application/x-votable+xml")}
         response = self._request(
             "POST", self.settings.tap_url.rstrip("/") + "/sync", data=data, files=files
         )
@@ -265,6 +313,11 @@ class AlercePool:
         text = response.text
         if not text.strip():
             return pd.DataFrame()
+        # The first line of a table holds column names. Anything else (an error
+        # page, a message) would be read as a table without rows.
+        head = text.strip().splitlines()[0]
+        if not re.fullmatch(r'"?\w+"?(,"?\w+"?)*', head.strip()):
+            raise PoolUnavailableError(f"ALeRCE's answer is not a table: {head[:120]!r}")
         frame = pd.read_csv(io.StringIO(text))
         frame.columns = [COLUMN_NAMES.get(str(c).lower(), str(c)) for c in frame.columns]
         if len(frame) >= self.settings.max_rows:
@@ -408,8 +461,10 @@ class AlercePool:
     ) -> tuple[dict[Any, pd.DataFrame], dict[str, int]]:
         """Many position searches: ``[(key, ra, dec), ...] -> {key: objects}``.
 
-        ``cones_per_query`` searches are written into one query; a position
-        search joined to an uploaded table is very slow on ALeRCE. ALeRCE
+        The positions are sent as an uploaded table, ``positions_per_upload``
+        per query. The search carries no survey condition and no second table
+        (either makes ALeRCE slow): objects of other surveys are dropped here,
+        and Rubin's object positions are read afterwards by object id. ALeRCE
         indexes its own mean position, so the search is widened by
         ``position_buffer_arcsec`` and the cut at ``radius_arcsec`` is made
         here on Rubin's object position (``separation_arcsec``).
@@ -424,51 +479,59 @@ class AlercePool:
         results: dict[Any, pd.DataFrame] = {}
         stats = {"cones": 0, "failed": 0, "requests": 0}
 
-        batches = [
-            keyed[i : i + settings.cones_per_query]
-            for i in range(0, len(keyed), settings.cones_per_query)
-        ]
+        step = settings.positions_per_upload
+        batches = [keyed[i : i + step] for i in range(0, len(keyed), step)]
         iterator: Any = batches
         if progress:
             from tqdm import tqdm
 
             iterator = tqdm(batches, desc="ALeRCE searches", unit="query")
+        found = []
         for batch in iterator:
-            parts = []
-            for number, (key, ra, dec) in batch:
-                stop = stops.get(key)
-                parts.append(
-                    CONE_SELECT.format(
-                        key=number,
-                        sid=LSST_SID,
-                        ra=float(ra),
-                        dec=float(dec),
-                        radius_deg=search_deg,
-                        stop=f" AND o.firstmjd <= {float(stop):.6f}" if stop is not None else "",
-                    )
-                )
+            table = _position_table(
+                [number for number, _ in batch],
+                [float(centre[1]) for _, centre in batch],
+                [float(centre[2]) for _, centre in batch],
+            )
             stats["requests"] += 1
             try:
-                frame = self.run_adql(" UNION ALL ".join(parts))
+                frame = self.run_adql(CONE_SELECT.format(radius_deg=search_deg), positions=table)
             except Exception as exc:
-                logger.warning("ALeRCE search batch of %d failed: %s", len(batch), exc)
+                logger.warning("ALeRCE search of %d positions failed: %s", len(batch), exc)
                 stats["failed"] += len(batch)
                 continue
             stats["cones"] += len(batch)
-            by_anchor = {int(a): g for a, g in frame.groupby("anchor")} if not frame.empty else {}
-            for number, (key, ra, dec) in batch:
-                group = by_anchor.get(number)
-                if group is None:
-                    results[key] = empty_pool()
-                    continue
-                pool = self._to_pool(group.drop(columns=["anchor"]))
-                pool["separation_arcsec"] = separation_arcsec(ra, dec, pool["ra"], pool["dec"])
-                pool = pool[pool["separation_arcsec"] <= radius_arcsec]
-                separation = pool.set_index("diaObjectId")["separation_arcsec"]
-                clean = normalise(pool, source=self.name)
-                if with_separation:
-                    clean["separation_arcsec"] = clean["diaObjectId"].map(separation)
-                results[key] = clean
+            if not frame.empty:
+                found.append(frame[frame["sid"] == LSST_SID].drop(columns=["sid"]))
+
+        rows = pd.concat(found, ignore_index=True) if found else pd.DataFrame()
+        if not rows.empty:
+            rows["diaObjectId"] = rows["diaObjectId"].astype("int64")
+            ids = sorted(set(rows["diaObjectId"]))
+            stats["requests"] += -(-len(ids) // settings.upload_chunk_size)
+            dia = self._query_ids(DIA_POSITION_SELECT, ids, settings.upload_chunk_size)
+            if dia.empty:
+                rows = rows.assign(dia_ra=np.nan, dia_dec=np.nan)
+            else:
+                dia["diaObjectId"] = dia["diaObjectId"].astype("int64")
+                rows = rows.merge(dia, on="diaObjectId", how="left")
+        by_anchor = {int(a): g for a, g in rows.groupby("anchor")} if not rows.empty else {}
+        for number, (key, ra, dec) in keyed:
+            group = by_anchor.get(number)
+            if group is None:
+                results[key] = empty_pool()
+                continue
+            stop = stops.get(key)
+            if stop is not None:
+                group = group[group["firstDiaSourceMjdTai"] <= float(stop)]
+            pool = self._to_pool(group.drop(columns=["anchor"]))
+            pool["separation_arcsec"] = separation_arcsec(ra, dec, pool["ra"], pool["dec"])
+            pool = pool[pool["separation_arcsec"] <= radius_arcsec]
+            separation = pool.set_index("diaObjectId")["separation_arcsec"]
+            clean = normalise(pool, source=self.name)
+            if with_separation:
+                clean["separation_arcsec"] = clean["diaObjectId"].map(separation)
+            results[key] = clean
         return results, stats
 
     # -- alerts -----------------------------------------------------------------
@@ -480,12 +543,20 @@ class AlercePool:
         chunk_size: int | None = None,
         columns: str | None = None,
     ) -> pd.DataFrame:
-        """Every alert of the given objects: id, time and position."""
+        """Every alert of the given objects: id, time and position.
+
+        ALeRCE also lists detections that were never sent as alerts; they
+        carry no images and are left out here.
+        """
         empty = pd.DataFrame(columns=["diaObjectId", "diaSourceId", "midpointMjdTai", "ra", "dec"])
         if not len(dia_object_ids):
             return empty
         frame = self._query_ids(HISTORY_SELECT, dia_object_ids, self.settings.upload_chunk_size)
-        return frame if not frame.empty else empty
+        if frame.empty:
+            return empty
+        if "has_stamp" in frame.columns:
+            frame = sent_as_alert(frame).drop(columns="has_stamp")
+        return frame
 
     def fetch_lightcurves(self, dia_object_ids: Sequence[int]) -> pd.DataFrame:
         """Every alert of the given objects with its fluxes (nJy), one row each."""
@@ -534,6 +605,9 @@ class AlercePool:
                 )
             with fits.open(io.BytesIO(body)) as layers:
                 planes[name] = np.asarray(layers[0].data, dtype="float32")
+                sky = sky_numbers(layers[0].header) if name == "science" else None
+                if sky is not None:
+                    planes["sky"] = sky
                 if extra_layers:
                     for layer in layers[1:]:
                         suffix = STAMP_EXTRA_LAYERS.get(layer.name)

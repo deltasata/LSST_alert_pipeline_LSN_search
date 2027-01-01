@@ -225,8 +225,11 @@ class AlercePoolConfig(_Base):
     #: Retries of a broker fault; pauses of retry_pause_s x 1, 3, 9...
     retries: int = Field(default=3, ge=0)
     retry_pause_s: float = Field(default=2.0, ge=0)
-    #: Position searches written into one query.
-    cones_per_query: int = Field(default=200, gt=0)
+    #: The same for a request that got no answer at all within timeout_s
+    #: (null: as ``retries``).
+    retries_after_silence: int | None = Field(default=None, ge=0)
+    #: Positions sent in one uploaded table for Part B's position search.
+    positions_per_upload: int = Field(default=5000, gt=0)
     #: The search runs on ALeRCE's mean position; the cut is made on Rubin's
     #: object position. They differ by up to ~1.2 arcsec, so the search is
     #: widened by this much.
@@ -249,6 +252,9 @@ class BabamulPoolConfig(_Base):
     min_interval_s: float = Field(default=0.2, ge=0)
     retries: int = Field(default=3, ge=0)
     retry_pause_s: float = Field(default=2.0, ge=0)
+    #: The same for a request that got no answer at all within timeout_s
+    #: (null: as ``retries``).
+    retries_after_silence: int | None = Field(default=None, ge=0)
     #: Positions per search request (Babamul allows 1 to 1,000).
     positions_per_request: int = Field(default=1000, gt=0, le=1000)
     #: Alerts per stamp request (Babamul allows 1 to 100).
@@ -554,6 +560,8 @@ class PartCConfig(_Base):
     lasair_timeout_s: float = Field(default=60.0, gt=0)
     #: Lasair stamp route: first pause before a retry; each later one is 3x longer.
     lasair_retry_pause_s: float = Field(default=2.0, ge=0)
+    #: Stop asking Lasair after this many alerts in a row without an answer (0: never).
+    lasair_give_up_after: int = Field(default=50, ge=0)
     #: AMPEL stamp route: the archive's address.
     ampel_stamp_url: str = "https://lsst-archive.ampel.zeuthen.desy.de/api/lsst/archive/v1"
     #: AMPEL stamp route: requests at once.

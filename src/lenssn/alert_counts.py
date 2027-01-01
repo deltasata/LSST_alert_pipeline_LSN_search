@@ -59,6 +59,8 @@ class BrokerCounts:
     #: What the numbers are, in words, printed with the table.
     note: str = ""
     error: str = ""
+    #: The exception behind ``error``, where there was one.
+    cause: BaseException | None = None
     #: Requests sent (Fink, Lasair) or GiB read (Pitt-Google), for the record.
     cost: str = ""
 
@@ -208,7 +210,8 @@ def count_pittgoogle(config: PipelineConfig, start: datetime, end: datetime) -> 
         read = _ledger_gib(config) - before
     except Exception as exc:
         logger.warning("pittgoogle counts failed: %s", exc)
-        return BrokerCounts("pittgoogle", False, note=note, error=f"{type(exc).__name__}: {exc}")
+        error = f"{type(exc).__name__}: {exc}"
+        return BrokerCounts("pittgoogle", False, note=note, error=error, cause=exc)
 
     frame = frame.copy()
     frame["day"] = [

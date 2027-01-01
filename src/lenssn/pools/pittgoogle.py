@@ -321,6 +321,8 @@ def planes_from_avro(raw: bytes) -> dict[str, Any]:
     import numpy as np
     from astropy.io import fits
 
+    from lenssn.stamp_sky import sky_numbers
+
     planes: dict[str, Any] = {}
     record = next(iter(fastavro.reader(io.BytesIO(raw))), None)
     if not isinstance(record, dict):
@@ -340,8 +342,11 @@ def planes_from_avro(raw: bytes) -> dict[str, Any]:
         payload = gzip.decompress(blob) if bytes(blob[:2]) == b"\x1f\x8b" else bytes(blob)
         try:
             with fits.open(io.BytesIO(payload)) as hdul:
-                image = next((h.data for h in hdul if getattr(h, "data", None) is not None), None)
-            planes[key] = np.asarray(image, dtype=float) if image is not None else None
+                hdu = next((h for h in hdul if getattr(h, "data", None) is not None), None)
+                planes[key] = np.asarray(hdu.data, dtype=float) if hdu is not None else None
+                sky = sky_numbers(hdu.header) if hdu is not None and key == "science" else None
+                if sky is not None:
+                    planes["sky"] = sky
         except Exception:  # not FITS: try a raw array
             try:
                 planes[key] = np.array(json.loads(payload), dtype=float)

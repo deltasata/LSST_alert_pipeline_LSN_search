@@ -76,6 +76,10 @@ class PoolCapabilities:
     metered: bool = False
     #: True if the provider carries real (not simulated) survey data.
     has_real_data: bool = False
+    #: True if the provider's position of an object is not the one Rubin sends with
+    #: its alerts (that of its first or latest alert, or an own mean): Method 1 then
+    #: compares the mean positions of the objects' alerts.
+    mean_positions: bool = False
 
     @property
     def safe_for_per_candidate_loop(self) -> bool:

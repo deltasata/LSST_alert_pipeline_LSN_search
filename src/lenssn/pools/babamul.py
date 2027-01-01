@@ -30,6 +30,7 @@ from lenssn.pools.base import (
     PoolUnsupportedError,
     empty_pool,
 )
+from lenssn.stamp_sky import sky_numbers
 
 if TYPE_CHECKING:  # pragma: no cover
     from lenssn.config import BabamulPoolConfig, PipelineConfig
@@ -90,6 +91,9 @@ def decode_stamp(encoded: str, *, extra_layers: bool, name: str) -> dict[str, An
     planes: dict[str, Any] = {}
     with fits.open(io.BytesIO(raw)) as layers:
         planes[name] = np.asarray(layers[0].data, dtype="float32")
+        sky = sky_numbers(layers[0].header) if name == "science" else None
+        if sky is not None:
+            planes["sky"] = sky
         if extra_layers:
             for layer in layers[1:]:
                 suffix = STAMP_EXTRA_LAYERS.get(layer.name)
@@ -110,6 +114,7 @@ class BabamulPool:
         intervals_complete=False,  # the object search returns no dates
         metered=False,
         has_real_data=True,
+        mean_positions=True,
     )
 
     def __init__(
@@ -153,6 +158,7 @@ class BabamulPool:
         url = settings.base_url.rstrip("/") + path
         last = "no attempt made"
         status: int | None = None
+        cause: Exception | None = None
         for attempt in range(settings.retries + 1):
             if attempt:
                 time.sleep(settings.retry_pause_s * 3 ** (attempt - 1))
@@ -169,8 +175,15 @@ class BabamulPool:
             except BabamulAuthError:
                 raise
             except Exception as exc:
-                status, last = None, f"{type(exc).__name__}: {exc}"
+                status, last, cause = None, f"{type(exc).__name__}: {exc}", exc
+                if (
+                    type(exc).__name__ == "ReadTimeout"
+                    and settings.retries_after_silence is not None
+                    and attempt >= settings.retries_after_silence
+                ):
+                    raise PoolUnavailableError(f"Babamul: {last} for {path}") from exc
                 continue
+            cause = None
             status = response.status_code
             if status == 401:
                 raise BabamulAuthError(
@@ -189,7 +202,7 @@ class BabamulPool:
             return body.get("data", body) if isinstance(body, dict) else body
         raise PoolUnavailableError(
             f"Babamul: {last} for {path}, after {settings.retries} retries", status=status
-        )
+        ) from cause
 
     # -- status -----------------------------------------------------------------
 
@@ -221,12 +234,27 @@ class BabamulPool:
     def _search(
         self, kind: str, numbered: Sequence[tuple[int, float, float]], radius_arcsec: float
     ) -> dict[int, list[dict[str, Any]]]:
-        """One request: ``kind`` is "objects" or "alerts"; keys are the given numbers."""
+        """The objects or alerts (``kind``) at each position; keys are the given numbers.
+
+        Babamul refuses an answer above 256 MB. How large an answer is depends
+        on the alerts at the positions, which are not known beforehand, so a
+        refused request is asked again in two halves, as often as needed.
+        """
         payload = {
             "radius_arcsec": float(radius_arcsec),
             "coordinates": {str(n): [float(ra), float(dec)] for n, ra, dec in numbered},
         }
-        data = self._request("POST", f"/surveys/LSST/{kind}/cone-search", json=payload)
+        try:
+            data = self._request("POST", f"/surveys/LSST/{kind}/cone-search", json=payload)
+        except PoolUnavailableError as exc:
+            too_large = exc.status == 400 and "exceed" in str(exc)
+            if not too_large or len(numbered) < 2:
+                raise
+            middle = len(numbered) // 2
+            return {
+                **self._search(kind, numbered[:middle], radius_arcsec),
+                **self._search(kind, numbered[middle:], radius_arcsec),
+            }
         return {int(k): list(v) for k, v in (data or {}).items()}
 
     def fetch_cone(

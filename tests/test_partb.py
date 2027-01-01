@@ -237,6 +237,91 @@ def test_both_backends_return_the_same_columns(cfg: PipelineConfig, monkeypatch)
     assert setb is pg_result.setb and stats is pg_result.stats
 
 
+class _PoorPositions:
+    """A broker whose object position is that of the first alert."""
+
+    name = "fake"
+    capabilities = type("C", (), {"intervals_complete": True, "mean_positions": True})()
+
+    def __init__(self) -> None:
+        step = 1 / 3600
+        # object 1 and 2: 9.6 arcsec apart by their means, 10.4 by their first alerts;
+        # object 3: 10.4 from object 1 by its mean, 9.6 by its first alert
+        self.alerts = pd.DataFrame(
+            [
+                (1, 11, 10.0, 0.0, 61300.0),
+                (1, 12, 10.0, 0.0, 61301.0),
+                (2, 21, 10.0, 10.4 * step, 61300.0),
+                (2, 22, 10.0, 8.8 * step, 61301.0),
+                (2, 22, 10.0, 8.8 * step, 61301.0),  # the same alert, held twice
+                (3, 31, 10.0, -9.6 * step, 61300.0),
+                (3, 32, 10.0, -11.2 * step, 61301.0),
+            ],
+            columns=["diaObjectId", "diaSourceId", "ra", "dec", "midpointMjdTai"],
+        )
+        self.radius = 0.0
+
+    def fetch_cones(self, centres, radius, **kw):  # type: ignore[no-untyped-def]
+        self.radius = radius
+        first = self.alerts.drop_duplicates("diaObjectId")[["diaObjectId", "ra", "dec"]]
+        rows = first.assign(firstDiaSourceMjdTai=1.0, lastDiaSourceMjdTai=1.0, nDiaSources=0)
+        return {k: rows.copy() for k, _, _ in centres}, {"cones": len(centres), "failed": 0}
+
+    def fetch_source_histories(self, ids, *, chunk_size=1000):  # type: ignore[no-untyped-def]
+        return self.alerts[self.alerts["diaObjectId"].isin(ids)]
+
+
+@pytest.mark.parametrize("moved", [0.0, 1.0 / 3600])
+def test_method_1_compares_mean_positions_where_a_broker_has_only_poor_ones(
+    cfg: PipelineConfig, moved: float
+) -> None:
+    """The pairs do not depend on the position Set A came with, and the table shows
+    the positions that were compared."""
+    broker = _PoorPositions()
+    a = set_a(1).assign(diaObjectId=1, ra=10.0, dec=moved)
+    result = partb.get_backend("fink").run(a, config=cfg, broker=broker)
+    assert broker.radius == pytest.approx(10 + cfg.associate.alert_buffer_arcsec)
+    pairs = result.pairs[["object_id_1", "object_id_2"]].to_numpy().tolist()
+    assert pairs == [[1, 2]]
+    assert result.pairs["separation_arcsec"].iloc[0] == pytest.approx(9.6, abs=1e-3)
+    at = result.setb.set_index("diaObjectId")
+    assert at.loc[1, "dec"] == pytest.approx(0.0, abs=1e-9)
+    assert at.loc[2, "dec"] * 3600 == pytest.approx(9.6, abs=1e-3)
+
+
+def test_an_alert_held_twice_counts_once() -> None:
+    rows = _PoorPositions().alerts
+    spans = associate._intervals_from_history(rows)
+    assert spans.loc[2, "nDiaSources"] == 2
+
+
+def test_the_mean_right_ascension_across_zero() -> None:
+    assert associate._mean_ra(pd.Series([359.9, 0.1])) % 360 == pytest.approx(0.0, abs=1e-9)
+    assert associate._mean_ra(pd.Series([10.0, 20.0])) == pytest.approx(15.0)
+
+
+def test_groups_and_set_b_use_the_same_numbers() -> None:
+    """Objects without a match are left out of the groups: the numbers stay in step."""
+    objects = set_a(6)
+    links = pd.DataFrame(
+        {
+            "object_id_1": [objects["diaObjectId"][1], objects["diaObjectId"][3]],
+            "object_id_2": [objects["diaObjectId"][2], objects["diaObjectId"][5]],
+            "separation_arcsec": [1.0, 2.0],
+            "time_gap_days": [0.0, 0.0],
+        }
+    )
+    a = objects.iloc[[1, 4, 5]]
+    setb = associate.assemble_setb(a, objects, links, method="object")
+    groups = associate._build_groups(
+        objects, links, method="object", anchors=set(a["diaObjectId"].astype(int))
+    )
+    for g in groups.itertuples():
+        members = {int(x) for x in str(g.dia_object_ids).split(",")}
+        assert members == set(setb["diaObjectId"][setb["assoc_id"] == g.assoc_id].astype(int))
+    assert len(groups) == setb["assoc_id"].nunique() == 3
+
+
 # --------------------------------------------------------------------------
 # Pitt-Google specifics: the date->table map, read from Pitt-Google
 # --------------------------------------------------------------------------
@@ -530,6 +615,27 @@ def test_pairs_sql_applies_both_tests_with_the_shared_definitions(cfg: PipelineC
     # Method 2: the object's own detections against the companion's, at exactly x
     assert "ST_DWITHIN(o.a_det, c.det, @radius_m)" in PAIRS_ALERT_SQL
     assert "@radius_wide_m" in PAIRS_ALERT_SQL
+    # Method 2: a companion's dates and count come from all its alerts, not only
+    # from those inside the circle
+    dates = PAIRS_ALERT_SQL.split("bint AS (")[1].split("pairs AS (")[0]
+    assert "JOIN alerts USING (diaObjectId)" in dates and "DISTINCT" in dates
+
+
+def test_fink_route_refuses_an_incomplete_search(cfg: PipelineConfig) -> None:
+    """A failed position search would leave Set A objects without their companions."""
+    from lenssn.partb.base import PartBUnavailableError
+
+    class _Broker:
+        name = "fink"
+
+        def fetch_cones(self, centres, radius, **_):  # type: ignore[no-untyped-def]
+            return {}, {"cones": len(centres), "failed": 1}
+
+        def fetch_source_histories(self, ids, **_):  # type: ignore[no-untyped-def]
+            return as_detections(set_a()).query("diaObjectId in @ids")
+
+    with pytest.raises(PartBUnavailableError, match="incomplete"):
+        partb.get_backend("fink").run(set_a(), config=cfg, broker=_Broker())
 
 
 def test_pairs_strategy_keeps_a_companion_once_with_all_its_ties(cfg: PipelineConfig) -> None:
@@ -696,3 +802,96 @@ def test_reading_an_empty_directory_says_how_to_fill_it(tmp_path: Path) -> None:
 
     with pytest.raises(PartBUnavailableError, match="finkctl transfer"):
         read_delivery(tmp_path)
+
+
+def test_set_a_takes_its_position_from_its_latest_alert_like_a_companion() -> None:
+    from lenssn.partb.pittgoogle import _set_a_rows
+
+    set_a = pd.DataFrame({"diaObjectId": [1, 2], "ra": [10.0, 20.0], "dec": [1.0, 2.0]})
+    own = pd.DataFrame(
+        {
+            "diaObjectId": [1, 1],
+            "diaSourceId": [11, 12],
+            "midpointMjdTai": [61380.0, 61381.0],
+            "object_ra": [10.0001, 10.0002],  # the later alert's object position wins
+            "object_dec": [1.0001, 1.0002],
+        }
+    )
+    rows = _set_a_rows(set_a, own).set_index("diaObjectId")
+    assert (rows.loc[1, "ra"], rows.loc[1, "dec"]) == (10.0002, 1.0002)
+    assert (rows.loc[2, "ra"], rows.loc[2, "dec"]) == (20.0, 2.0)  # no alert: Set A's own
+    assert rows.loc[1, "firstDiaSourceMjdTai"] == 61380.0 and rows.loc[1, "nDiaSources"] == 2
+
+
+def _spread_set_a(n: int) -> pd.DataFrame:
+    rng = np.random.default_rng(5)
+    return pd.DataFrame(
+        {
+            "diaObjectId": np.arange(1, n + 1, dtype="int64"),
+            "ra": rng.uniform(0, 360, n),
+            "dec": rng.uniform(-60, 0, n),
+            "firstDiaSourceMjdTai": 61360.0,
+            "lastDiaSourceMjdTai": 61361.0,
+        }
+    )
+
+
+def test_a_set_a_too_long_for_one_query_is_cut_and_nothing_is_lost(cfg: PipelineConfig) -> None:
+    from lenssn.partb import pittgoogle as pg
+
+    small = _spread_set_a(2000)
+    assert pg.question_parts(small, cfg)[0] is small
+    large = _spread_set_a(100_000)
+    for ids_only, per in ((False, pg.BYTES_PER_OBJECT), (True, pg.BYTES_PER_OBJECT_ID)):
+        parts = pg.question_parts(large, cfg, ids_only=ids_only)
+        assert len(parts) > 1
+        assert max(map(len, parts)) - min(map(len, parts)) <= 1
+        ids = pd.concat(parts)["diaObjectId"]
+        assert ids.is_unique and set(ids) == set(large["diaObjectId"])
+        for part in parts:
+            pixels = pg.search_pixels(part, cfg).size
+            assert per * len(part) + pg.BYTES_PER_PIXEL * pixels <= pg.REQUEST_BYTES_MAX
+
+
+def test_set_a_is_sent_with_every_digit() -> None:
+    from lenssn.partb import pittgoogle as pg
+
+    seta = _spread_set_a(50)
+    seta["diaObjectId"] += 171313000000000000
+    for line, row in zip(pg._set_a_lines(seta), seta.itertuples(index=False), strict=True):
+        number, *values = line.split(",")
+        assert int(number) == row.diaObjectId
+        assert tuple(map(float, values)) == tuple(row)[1:]
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_the_answers_of_the_parts_are_joined(
+    cfg: PipelineConfig, monkeypatch: pytest.MonkeyPatch, dry: bool
+) -> None:
+    from lenssn import bq
+    from lenssn.partb import pittgoogle as pg
+
+    windows = {"alerts_v11_2": ("2026-11-11", "2026-12-31")}
+    monkeypatch.setattr(pg, "_DISCOVERED", {("pitt-alert-broker", "lsst"): windows})
+    monkeypatch.setattr(pg, "discover_table_windows", lambda config, **k: windows)
+    monkeypatch.setattr(pg, "REQUEST_BYTES_MAX", 60_000)
+    asked: list[list[int]] = []
+
+    def fake(sql: str, *, params: dict, dry_run_only: bool, **kwargs: object) -> pd.DataFrame:
+        assert dry_run_only is dry
+        ids = [int(line.split(",")[0]) for line in params["seta"]]
+        asked.append(ids)
+        frame = pd.DataFrame({"seta_id": ids, "sep_arcsec": 1.0})
+        return frame.iloc[:0] if dry or 7 in ids else frame
+
+    monkeypatch.setattr(bq, "run_query", fake)
+    seta = _spread_set_a(500)
+    frame, stats = pg.PittGooglePartB().fetch_pairs(
+        seta, config=cfg, start_mjd=None, end_mjd=61370.0, dry_run_only=dry
+    )
+    assert stats["parts"] == len(asked) > 1
+    assert sorted(i for ids in asked for i in ids) == list(range(1, 501))
+    if not dry:
+        without = next(ids for ids in asked if 7 in ids)
+        assert set(frame["seta_id"]) == set(range(1, 501)) - set(without)
+        assert stats["rows_returned"] == len(frame)
