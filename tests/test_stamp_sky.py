@@ -37,7 +37,9 @@ def test_the_matrix_may_be_written_as_pc_and_cdelt() -> None:
         parts[f"CDELT{i}"] = SCALE
         for j in (1, 2):
             parts[f"PC{i}_{j}"] = whole[f"CD{i}_{j}"] / SCALE
-    assert np.allclose(sky_numbers(parts), sky_numbers(whole), rtol=1e-12, atol=0)
+    one, two = sky_numbers(parts), sky_numbers(whole)
+    assert one is not None and two is not None
+    assert np.allclose(one, two, rtol=1e-12, atol=0)
 
 
 def test_a_header_without_them_gives_nothing() -> None:

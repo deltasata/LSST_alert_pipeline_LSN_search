@@ -476,7 +476,12 @@ def test_the_cone_search_sends_no_date(
     object seen again after T2 would be lost."""
     pool = FinkPool(cfg)
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(pool, "_post", lambda p, d: sent.append(d) or [])
+
+    def post(path: str, payload: dict[str, Any]) -> list[Any]:
+        sent.append(payload)
+        return []
+
+    monkeypatch.setattr(pool, "_post", post)
     pool.fetch_cones([(1, 10.0, -5.0)], 10.0, stop_mjds={1: 61000.0})
     assert len(sent) == 1
     assert not {"stopdate", "startdate"} & set(sent[0])
